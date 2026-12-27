@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Link-time optimization is for shipping builds; it only slows CI down.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  lint:
+    name: Format and lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy && rustup default 1.101.0
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p nes-core -p nes-runner -p search-harness --all-targets --locked --features nes-core/jit,nes-runner/jit,search-harness/jit -- -D warnings
+
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --workspace --locked --no-fail-fast
+
+  jit:
+    name: Tests with the JIT
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: tools/fetch-test-roms.sh
+      - run: cargo test --release --locked -p nes-core -p nes-runner -p search-harness --features nes-core/jit,nes-runner/jit,search-harness/jit
+      - run: cargo test --release --locked -p nes-core -p nes-runner -p search-harness --features nes-core/jit,nes-runner/jit,search-harness/jit -- --ignored with_test_roms
+
+  conformance:
+    name: Conformance ROMs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: tools/fetch-test-roms.sh
+      - run: cargo test --release --workspace --locked -- --ignored with_test_roms
+      - run: tools/run-conformance.sh
+
+  window:
+    name: Open the app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xdotool imagemagick mesa-vulkan-drivers libxkbcommon-x11-0
+      - run: cargo build --release --locked -p ninthsprite
+      - name: Play the example movie on a virtual screen
+        run: |
+          xvfb-run -s "-screen 0 1280x800x24" bash -eu -c '
+            target/release/ninthsprite game/eight-is-a-crowd.nes docs/examples/eight-is-a-crowd.nesreplay &
+            window=$(timeout 30 xdotool search --sync --name "^Ninth Sprite$")
+            sleep 10
+            import -window "$window" window.png
+            kill %1
+          '
+          colors=$(identify -format %k window.png)
+          echo "$colors colors"
+          test "$colors" -gt 10
+      - uses: actions/upload-artifact@v7
+        with:
+          name: window
+          path: window.png
+
+  game:
+    name: Rebuild the bundled game
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y cc65
+      - run: game/build.sh
+      - run: cmp game/build/eight-is-a-crowd.nes game/eight-is-a-crowd.nes
+
+  minimum-rust:
+    name: Minimum supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 check --workspace --locked --features nes-core/jit

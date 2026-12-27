@@ -1,0 +1,29 @@
+[package]
+name = "search-harness"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Deterministic NES replay validation and bounded branching search"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+jit = ["nes-core/jit"]
+
+[dependencies]
+md-5 = "0.10.6"
+nes-cartridge = { path = "../nes-cartridge" }
+nes-core = { path = "../nes-core" }
+nes-debugger = { path = "../nes-debugger" }
+nes-disasm = { path = "../nes-disasm" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha1 = "0.10.6"
+zip = { version = "2.2.2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+rom-paths = { path = "../rom-paths" }

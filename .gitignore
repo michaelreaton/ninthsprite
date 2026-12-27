@@ -1,0 +1,21 @@
+/target
+/test-roms/
+/game/build/
+.DS_Store
+*.swp
+*~
+
+# Console software and anything captured from it never belongs in this
+# repository. The one exception is our own game.
+*.nes
+*.NES
+*.fds
+*.unif
+*.unf
+*.rom
+*.sav
+*.fm2
+*.fcm
+*.bk2
+*.recorded.nesreplay
+!/game/eight-is-a-crowd.nes

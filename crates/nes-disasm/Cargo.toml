@@ -1,0 +1,18 @@
+[package]
+name = "nes-disasm"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "6502 disassembly, symbols, control-flow analysis, and confidence-labeled decompilation"
+
+[lints]
+workspace = true
+
+[dependencies]
+nes-cartridge = { path = "../nes-cartridge" }
+nes-core = { path = "../nes-core" }
+
+[dev-dependencies]
+rom-paths = { path = "../rom-paths" }

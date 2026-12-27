@@ -1,0 +1,20 @@
+[package]
+name = "ninthsprite"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ninth Sprite: desktop NES emulator with rewind, replay, debugger and disassembly panes"
+
+[lints]
+workspace = true
+
+[dependencies]
+nes-cartridge = { path = "../nes-cartridge" }
+nes-core = { path = "../nes-core" }
+nes-debugger = { path = "../nes-debugger" }
+nes-disasm = { path = "../nes-disasm" }
+search-harness = { path = "../search-harness" }
+pixels = "0.13.0"
+winit = "0.28.7"

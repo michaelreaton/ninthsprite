@@ -1,0 +1,37 @@
+[workspace]
+members = [
+    "crates/nes-cartridge",
+    "crates/nes-core",
+    "crates/nes-debugger",
+    "crates/nes-disasm",
+    "crates/nes-runner",
+    "crates/search-harness",
+    "crates/ninthsprite",
+    "crates/rom-paths",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Michael Eaton"]
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+assert_is_empty = "allow"
+doc_markdown = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

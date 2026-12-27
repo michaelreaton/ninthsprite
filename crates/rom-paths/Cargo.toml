@@ -1,0 +1,12 @@
+[package]
+name = "rom-paths"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Locations of the ROMs that some tests need"
+publish = false
+
+[lints]
+workspace = true

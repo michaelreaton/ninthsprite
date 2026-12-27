@@ -1,0 +1,48 @@
+{
+  "scenarios": [
+    {
+      "name": "1-1-open-ground",
+      "about": "Plain running with nothing in the way. Most of SMB1 is this, and it is where the search should be cheapest; here to measure cost, not capability. Measured at 182 simulated frames per committed, the cheapest thing the search does. Calibration: 1500 frames reached 96,250, a gain of 2,102 at 1.40 px per frame; this target allows that gain to fall 15% short before failing.",
+      "budget_frames": 1500,
+      "deadline_seconds": 90,
+      "target": {
+        "kind": "distance_at_most",
+        "distance": 96565
+      }
+    },
+    {
+      "name": "1-1-first-obstacles",
+      "about": "The opening pipes and the first goomba, without asking for the whole course. A whole course took four minutes and told us the same thing this does in one: whether the search still gets through ordinary ground at ordinary cost. Calibration: 900 frames reached 97,206, a gain of 1,146 at 1.27 px per frame; this target allows that gain to fall 15% short before failing.",
+      "budget_frames": 900,
+      "deadline_seconds": 90,
+      "target": {
+        "kind": "distance_at_most",
+        "distance": 97377
+      }
+    },
+    {
+      "name": "1-2-underground",
+      "about": "The stretch every configuration measured so far has eventually stalled in, entered from a verified prefix. Asks for 900 pixels of it rather than all 2896: the whole crossing is deadline-bound at this search's cost, so asking for it measures the clock instead of the change. Calibration: 924 frames reached 93,951, a gain of 934 at 1.01 px per frame; this target allows that gain to fall 15% short before failing.",
+      "prefix": "world1-into-1-2-ending.nesreplay",
+      "prefix_frames": 3417,
+      "budget_frames": 1000,
+      "deadline_seconds": 120,
+      "target": {
+        "kind": "distance_at_most",
+        "distance": 94091
+      }
+    },
+    {
+      "name": "1-2-into-1-3",
+      "about": "Out of the exit pipe, along the shared ending course, through the flagpole and into 1-3. The one place a transition is exercised from a position the search actually reaches. It cleared this in 205 seconds when the target was first set 696 pixels too far into 1-3 to be reached in time.",
+      "prefix": "world1-into-1-2-ending.nesreplay",
+      "prefix_frames": 5382,
+      "budget_frames": 1600,
+      "deadline_seconds": 240,
+      "target": {
+        "kind": "reach_area",
+        "area": "w1/a3/$26"
+      }
+    }
+  ]
+}

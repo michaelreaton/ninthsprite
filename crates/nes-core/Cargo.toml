@@ -1,0 +1,32 @@
+[package]
+name = "nes-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Deterministic CPU, PPU, APU and bus emulation core"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
+
+[dependencies]
+nes-cartridge = { path = "../nes-cartridge" }
+cranelift-codegen = { version = "=0.104.3", optional = true }
+cranelift-frontend = { version = "=0.104.3", optional = true }
+cranelift-jit = { version = "=0.104.3", optional = true }
+cranelift-module = { version = "=0.104.3", optional = true }
+cranelift-native = { version = "=0.104.3", optional = true }
+
+[dev-dependencies]
+rom-paths = { path = "../rom-paths" }

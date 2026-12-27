@@ -1,0 +1,19 @@
+[package]
+name = "nes-debugger"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Deterministic NES debugger with stepping, breakpoints, watchpoints, snapshots, and traces"
+
+[lints]
+workspace = true
+
+[dependencies]
+nes-cartridge = { path = "../nes-cartridge" }
+nes-core = { path = "../nes-core" }
+nes-disasm = { path = "../nes-disasm" }
+
+[dev-dependencies]
+rom-paths = { path = "../rom-paths" }

@@ -1,0 +1,28 @@
+[package]
+name = "nes-runner"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Command-line runner: ROM inspection, conformance tests, disassembly and debugger"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+jit = ["nes-core/jit"]
+
+[dependencies]
+nes-cartridge = { path = "../nes-cartridge" }
+nes-debugger = { path = "../nes-debugger" }
+nes-disasm = { path = "../nes-disasm" }
+nes-core = { path = "../nes-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+sha1 = "0.10.6"
+
+[dev-dependencies]
+rom-paths = { path = "../rom-paths" }
