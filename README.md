@@ -102,10 +102,9 @@ and shows how to run the tests yourself.
 
 ## Licence
 
-Not settled yet. `Cargo.toml` names MIT or Apache-2.0, but there is no licence
-file and the choice hasn't been confirmed. Until there is one, please ask before
-reusing the code. Work by others that this project uses is listed in
-[THIRD-PARTY.md](THIRD-PARTY.md).
+Use Ninth Sprite, including its game, under either the [MIT](LICENSE-MIT) or the
+[Apache 2.0](LICENSE-APACHE) licence, whichever suits you. Work by others that
+this project uses is listed in [THIRD-PARTY.md](THIRD-PARTY.md).
 
 No commercial game is included, and none is needed to build, test or try
 Ninth Sprite. It is not connected with Nintendo.
