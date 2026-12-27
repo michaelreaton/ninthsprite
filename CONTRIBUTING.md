@@ -4,8 +4,9 @@ Bug reports and changes are welcome. A good bug report names the game or test
 ROM and the frame where it goes wrong. A [recording](docs/app.md#recording-and-movies)
 is even better. Please don't attach commercial ROMs, or link to them.
 
-The [licence](README.md#licence) isn't settled yet, so please open an issue
-before writing a larger change.
+Ninth Sprite is available under the [MIT or Apache 2.0 licence](README.md#licence).
+Unless you say otherwise, anything you contribute is offered under the same
+terms. For a larger change, please open an issue first.
 
 ## Build and test
 
