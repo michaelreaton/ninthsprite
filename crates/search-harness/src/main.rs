@@ -945,6 +945,8 @@ fn main() -> ExitCode {
         "ace-replay" => ace_replay_command(&args),
         "lineage-scan-nrom" => lineage_scan_nrom_command(&args),
         "scan-write-surface" => scan_write_surface_command(&args),
+        "glitch-scan" => glitch_scan_command(&args),
+        "glitch-search" => glitch_search_command(&args),
         "ace-search-nrom" => ace_search_nrom_command(&args),
         "import-fm2" => import_fm2_command(&args),
         "inspect-movie" => inspect_movie_command(&args),
@@ -1069,6 +1071,7 @@ Super Mario Bros. (needs your own ROM)
 
 Arbitrary code execution research
   ace-replay, ace-search-nrom, scan-write-surface,
+  glitch-scan, glitch-search,
   lineage-scan-nrom, trace-smb1-lineage
 
 Common options
@@ -1959,6 +1962,377 @@ fn describe_definitions(
         })
         .collect::<Vec<_>>()
         .join(",")
+}
+
+#[allow(clippy::too_many_lines)]
+fn glitch_scan_command(args: &[String]) -> ExitCode {
+    use search_harness::glitch_scan::{
+        scan_ram_glitches_for_image, DispatchSelectorOrigin, IndexOrigin,
+    };
+    use search_harness::prg_decode::PrgImage;
+
+    if args.len() < 3 {
+        eprintln!("Usage: search-harness glitch-scan <rom> [--json report.json]");
+        return ExitCode::FAILURE;
+    }
+    let rom_bytes = match read_file(&args[2], "ROM") {
+        Ok(bytes) => bytes,
+        Err(error) => return report_error(&error),
+    };
+    let cartridge = match nes_cartridge::Cartridge::from_bytes(&rom_bytes) {
+        Ok(cartridge) => cartridge,
+        Err(error) => return report_error(&format!("ROM parse failed: {error}")),
+    };
+    let rom_sha256 = nes_cartridge::Cartridge::compute_sha256(&rom_bytes);
+    let image = match cartridge.header.mapper {
+        0 => PrgImage::new(&cartridge.prg_rom),
+        40 => PrgImage::new_mapper40(&cartridge.prg_rom, 0),
+        1 => PrgImage::new_mmc1(&cartridge.prg_rom, 0x0C, 0),
+        4 => PrgImage::new_mmc3(&cartridge.prg_rom, false, 0, 1),
+        other => {
+            return report_error(&format!(
+                "glitch-scan supports mappers 0, 1, 4, and 40; got mapper {other}"
+            ));
+        }
+    };
+    let image = match image {
+        Ok(image) => image,
+        Err(error) => return report_error(&format!("PRG image failed: {error}")),
+    };
+    let report = match scan_ram_glitches_for_image(&image, rom_sha256) {
+        Ok(report) => report,
+        Err(error) => return report_error(&format!("glitch-scan failed: {error}")),
+    };
+    println!(
+        "schema={} schema_version={} decoded={} ram_indexed_stores={} proven_safe={} flagged_unsafe={} confirmed_dedicated_leads={} confirmed_scratch={} unproven_register={} dispatch_sites={} unguarded_ram_dispatches={} indirect_jmps={} chains={} watched_index_cells={} watched_selector_cells={} json={}",
+        report.schema,
+        report.schema_version,
+        report.coverage.decoded_instructions,
+        report.coverage.total_ram_indexed_stores,
+        report.coverage.proven_safe_stores,
+        report.coverage.flagged_unsafe_stores,
+        report.coverage.confirmed_dedicated_leads,
+        report.coverage.confirmed_scratch_index_stores,
+        report.coverage.unproven_register_stores,
+        report.coverage.dispatch_sites_analyzed,
+        report.coverage.unguarded_ram_dispatch_sites,
+        report.coverage.indirect_jump_sites_analyzed,
+        report.corruption_chains.len(),
+        report.watched_index_cells.len(),
+        report.watched_selector_cells.len(),
+        option_value(args, "--json").as_deref().unwrap_or("none"),
+    );
+    if !report.corruption_chains.is_empty() {
+        println!(
+            "  -- confirmed static corruption chains reaching unguarded RAM dispatches/indirect jumps ({}) --",
+            report.corruption_chains.len()
+        );
+        for chain in report.corruption_chains.iter().take(25) {
+            let hops = chain
+                .hops
+                .iter()
+                .map(|hop| {
+                    format!(
+                        "${:04X} ({} ext={}) --off ${:02X}--> ${:04X}",
+                        hop.store_pc,
+                        hop.instruction.trim(),
+                        hop.inferred_extent,
+                        hop.required_offset,
+                        hop.corrupted_cell
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("  ==>  ");
+            let sample = chain.sample_ram_target.map_or_else(
+                || "indirect_jmp".to_string(),
+                |t| format!("idx=${:02X} -> ${:04X}", t.table_index, t.target_pc),
+            );
+            println!(
+                "  [{} hop(s)] {hops}  ==>  dispatch ${:04X} ({} RAM targets, e.g. {sample})",
+                chain.hops.len(),
+                chain.dispatch_call_pc,
+                chain.ram_target_count
+            );
+        }
+    }
+    let dedicated_leads: Vec<_> = report
+        .unsafe_ram_stores
+        .iter()
+        .filter(|s| s.confirmed_unbounded_index && s.uses_dedicated_index)
+        .collect();
+    if !dedicated_leads.is_empty() {
+        println!(
+            "  -- top confirmed dedicated-index leads ({} stores; {} shared-scratch and {} unproven-register stores omitted here but NOT proved safe) --",
+            dedicated_leads.len(),
+            report.coverage.confirmed_scratch_index_stores,
+            report.coverage.unproven_register_stores,
+        );
+        for store in dedicated_leads.iter().take(30) {
+            let origin = match &store.index_origin {
+                IndexOrigin::RamCell {
+                    address,
+                    has_accumulator_writer,
+                    reachable_by_unbounded_store,
+                    ..
+                } => format!(
+                    "ram=${address:04X} accum={has_accumulator_writer} corruptible={reachable_by_unbounded_store}"
+                ),
+                IndexOrigin::UnboundedLoop { step_pc } => format!("loop@${step_pc:04X}"),
+                IndexOrigin::UnprovenRegister => "unproven_reg".to_string(),
+            };
+            let min_off = store
+                .min_high_value_spill_offset
+                .map_or_else(|| "none".to_string(), |o| format!("${o:02X}"));
+            println!(
+                "  tier={} min_spill={min_off} {}  base=${:04X} ext={} origin=[{origin}] spill_targets={}",
+                store.risk_tier,
+                store.instruction,
+                store.base,
+                store.inferred_extent,
+                store.high_value_spill_targets.len()
+            );
+        }
+    }
+    if !report.dispatch_sites.is_empty() {
+        println!(
+            "  -- inline dispatch sites ({}) --",
+            report.dispatch_sites.len()
+        );
+        for site in &report.dispatch_sites {
+            let sel = match site.selector_origin {
+                DispatchSelectorOrigin::DirectRam { address, load_pc } => {
+                    format!("ram=${address:04X}@${load_pc:04X}")
+                }
+                DispatchSelectorOrigin::IndexedRam { base, load_pc } => {
+                    format!("indexed=${base:04X}@${load_pc:04X}")
+                }
+                DispatchSelectorOrigin::ComputedOrInherited { last_a_pc } => last_a_pc.map_or_else(
+                    || "inherited".to_string(),
+                    |pc| format!("computed@${pc:04X}"),
+                ),
+            };
+            println!(
+                "  call=${:04X} table=${:04X} entries={} selector={sel} unguarded={} ram_targets={}",
+                site.call_address,
+                site.table_address,
+                site.static_table_len,
+                site.unguarded,
+                site.internal_ram_targets.len()
+            );
+        }
+    }
+    if report.unsafe_ram_stores.is_empty() {
+        println!("  no unsafe RAM-indexed stores flagged.");
+    }
+    println!("  not_covered:");
+    for note in &report.coverage.not_covered {
+        println!("    - {note}");
+    }
+    if let Some(path) = option_value(args, "--json") {
+        if let Err(error) = write_json(&path, &report) {
+            return report_error(&format!("glitch-scan JSON write failed: {error}"));
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_lines)]
+fn glitch_search_command(args: &[String]) -> ExitCode {
+    use search_harness::glitch_search::{run_glitch_search, GlitchSearchConfig};
+
+    if args.len() < 3 {
+        eprintln!(
+            "Usage: search-harness glitch-search <rom> [--movie <file> --start-frame <N>] [--seed-span <N>] [--seed-stride <N>] [--seed <u64>] [--max-seconds <f64>] [--max-episodes <N>] [--max-frames <N>] [--rollout <N>] [--max-horizon <N>] [--allow-impossible-inputs] [--allow-p2] [--no-start-select] [--stop-on-ram-exec] [--output <witness.nesreplay>] [--json <report.json>]"
+        );
+        return ExitCode::FAILURE;
+    }
+    let rom_bytes = match read_file(&args[2], "ROM") {
+        Ok(bytes) => bytes,
+        Err(error) => return report_error(&error),
+    };
+    let mode = legality_mode(args);
+    let movie_path = option_value(args, "--movie");
+    let start_frame = match parse_trace_usize_option(args, "--start-frame", 0) {
+        Ok(frame) => frame,
+        Err(error) => return report_error(&error),
+    };
+    let loaded_movie = match movie_path.as_deref() {
+        Some(path) => match load_movie_for_cli(path, &rom_bytes, mode) {
+            Ok(movie) => Some(movie),
+            Err(error) => return report_error(&format!("Movie load failed: {error}")),
+        },
+        None => None,
+    };
+    let seed = match parse_trace_u64_option(args, "--seed", GlitchSearchConfig::default().seed) {
+        Ok(seed) => seed,
+        Err(error) => return report_error(&error),
+    };
+    let max_seconds = match option_value(args, "--max-seconds") {
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(secs) if secs >= 0.0 && secs.is_finite() => secs,
+            _ => return report_error("--max-seconds must be a finite non-negative number"),
+        },
+        None => GlitchSearchConfig::default().max_seconds,
+    };
+    let max_episodes = match parse_trace_usize_option(args, "--max-episodes", 0) {
+        Ok(v) => v,
+        Err(error) => return report_error(&error),
+    };
+    let max_total_frames = match parse_trace_u64_option(args, "--max-frames", 0) {
+        Ok(v) => v,
+        Err(error) => return report_error(&error),
+    };
+    let rollout_frames = match parse_trace_usize_option(
+        args,
+        "--rollout",
+        GlitchSearchConfig::default().rollout_frames,
+    ) {
+        Ok(v) if v > 0 => v,
+        Ok(_) => return report_error("--rollout must be positive"),
+        Err(error) => return report_error(&error),
+    };
+    let max_horizon_frames = match parse_trace_usize_option(
+        args,
+        "--max-horizon",
+        GlitchSearchConfig::default().max_horizon_frames,
+    ) {
+        Ok(v) if v > 0 => v,
+        Ok(_) => return report_error("--max-horizon must be positive"),
+        Err(error) => return report_error(&error),
+    };
+    let seed_span_frames = match parse_trace_usize_option(args, "--seed-span", 0) {
+        Ok(v) => v,
+        Err(error) => return report_error(&error),
+    };
+    let seed_stride_frames = match parse_trace_usize_option(args, "--seed-stride", 30) {
+        Ok(v) if v > 0 => v,
+        Ok(_) => return report_error("--seed-stride must be positive"),
+        Err(error) => return report_error(&error),
+    };
+    let config = GlitchSearchConfig {
+        seed,
+        max_seconds,
+        max_episodes,
+        max_total_frames,
+        rollout_frames,
+        max_horizon_frames,
+        seed_span_frames,
+        seed_stride_frames,
+        legality_mode: mode,
+        allow_p2: args.iter().any(|a| a == "--allow-p2"),
+        allow_start_select: !args.iter().any(|a| a == "--no-start-select"),
+        stop_on_ram_exec: args.iter().any(|a| a == "--stop-on-ram-exec"),
+        execution_engine: selected_execution_engine(),
+        ..GlitchSearchConfig::default()
+    };
+    let starting_point = match movie_path.as_deref() {
+        Some(path) => format!("{path}@{start_frame}"),
+        None => format!("power_on@{start_frame}"),
+    };
+    let outcome = match run_glitch_search(
+        &rom_bytes,
+        loaded_movie.as_ref().map(|m| &m.replay),
+        start_frame,
+        starting_point,
+        &config,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => return report_error(&format!("glitch-search failed: {error}")),
+    };
+
+    let r = &outcome.report;
+    println!(
+        "schema={} schema_version={} level={} static_unsafe_stores={} static_chains={} episodes={} escalation_trials={} frames={} wall_ms={} seed={} workers={} state_buckets={} novel_writes={} oob_writes={} anomalies={} max_chain_depth={} ram_execs={} ctrl_execs={} legality={}",
+        r.schema,
+        r.schema_version,
+        r.level_label,
+        r.static_unsafe_store_count,
+        r.static_corruption_chain_count,
+        r.coverage.episodes_run,
+        r.coverage.escalation_trials_run,
+        r.coverage.frames_simulated,
+        r.coverage.wall_time_ms,
+        r.coverage.seed,
+        r.coverage.workers,
+        r.coverage.distinct_state_buckets,
+        r.coverage.novel_writer_addr_pairs,
+        r.coverage.oob_writes_observed,
+        r.coverage.index_selector_anomalies_observed,
+        r.coverage.max_corruption_chain_depth,
+        r.coverage.ram_executions_observed,
+        r.coverage.controller_executions_observed,
+        r.legality_mode,
+    );
+    if !r.distinct_corruption_witnesses.is_empty() {
+        println!(
+            "  distinct corruption witnesses ({}):",
+            r.distinct_corruption_witnesses.len()
+        );
+        for w in &r.distinct_corruption_witnesses {
+            println!(
+                "    kind={} abs_frame={} rel_frame={} pc=${:04X} addr=${:04X} val=${:02X} off={:?} ext={:?} verified={}",
+                w.kind, w.absolute_frame, w.relative_frame, w.pc, w.address, w.value, w.offset, w.inferred_extent, w.verified_from_power_on
+            );
+        }
+    }
+    if let Some(ref w) = r.ram_execution_witness {
+        println!(
+            "  ram_execution_witness: abs_frame={} rel_frame={} pc=${:04X} addr=${:04X} op=${:02X} verified={}",
+            w.absolute_frame, w.relative_frame, w.pc, w.address, w.value, w.verified_from_power_on
+        );
+    }
+    if let Some(ref w) = r.controller_execution_witness {
+        println!(
+            "  controller_execution_witness: abs_frame={} rel_frame={} pc=${:04X} addr=${:04X} op=${:02X} verified={}",
+            w.absolute_frame, w.relative_frame, w.pc, w.address, w.value, w.verified_from_power_on
+        );
+    }
+    if r.corruption_witness.is_none()
+        && r.ram_execution_witness.is_none()
+        && r.controller_execution_witness.is_none()
+    {
+        println!("  nothing found within search budget.");
+    }
+    if !r.coverage.watched_index_high_watermarks.is_empty() {
+        println!("  watched index cell high-watermarks:");
+        for &(cell, bmax, smax) in &r.coverage.watched_index_high_watermarks {
+            println!("    ${cell:04X}: baseline_max={bmax:?} search_max={smax:?}");
+        }
+    }
+    if !r.coverage.store_high_watermarks.is_empty() {
+        println!("  top watched stores observed:");
+        for entry in r.coverage.store_high_watermarks.iter().take(10) {
+            println!(
+                "    {}  base=${:04X} ext={} baseline_max={:?} search_max={:?} overflow={}",
+                entry.instruction,
+                entry.base,
+                entry.inferred_extent,
+                entry.baseline_max_offset,
+                entry.search_max_offset,
+                entry.overflowed
+            );
+        }
+    }
+    println!("  not_covered:");
+    for note in &r.coverage.not_covered {
+        println!("    - {note}");
+    }
+    if let Some(output_path) = option_value(args, "--output") {
+        if let Some(ref replay) = outcome.best_replay {
+            if let Err(error) = write_optional_replay(Some(output_path.as_str()), replay) {
+                return report_error(&format!("Witness replay write failed: {error}"));
+            }
+            println!("  wrote verified witness replay to {output_path}");
+        } else {
+            println!("  no verified witness replay to write to {output_path}");
+        }
+    }
+    if let Some(path) = option_value(args, "--json") {
+        if let Err(error) = write_json(&path, &outcome.report) {
+            return report_error(&format!("glitch-search JSON write failed: {error}"));
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn lineage_scan_nrom_command(args: &[String]) -> ExitCode {

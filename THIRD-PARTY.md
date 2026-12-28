@@ -44,6 +44,13 @@ Hardware behaviour was taken mainly from the
 [NESdev Wiki](https://www.nesdev.org/wiki/Nesdev_Wiki) and from what the test
 ROMs above check.
 
+The dynamic glitch-search instrumentation in
+[crates/search-harness/src/glitch_search.rs](crates/search-harness/src/glitch_search.rs)
+(tracking novel `(writer_pc, ram_addr)` pairs and indexed-store high-watermarks
+to guide exploration) was inspired by ideas from Mikola Lysenko's
+[ratnes](https://github.com/mikolalysenko/ratnes) (MIT Licence). No code or
+movie data from `ratnes` is included in this repository.
+
 Earlier private versions contained parts based on other emulators. Those parts
 were rewritten from documentation and test ROMs before this repository was
 published. This wasn't a formal clean-room process: whoever rewrote them had seen
