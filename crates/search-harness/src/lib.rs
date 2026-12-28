@@ -19,6 +19,8 @@ pub mod fds_bios;
 pub mod fm2;
 pub mod frame_driver;
 pub mod frame_rule;
+pub mod glitch_scan;
+pub mod glitch_search;
 pub mod movie;
 pub mod parallel;
 pub mod png;

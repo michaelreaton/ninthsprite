@@ -68,6 +68,51 @@ attempts are getting warmer.
 
 `search` does the same from the moment the console is switched on.
 
+## Scan and search for memory glitches
+
+`glitch-scan` inspects a ROM's decoded 6502 code without running it. It flags
+indexed stores into internal RAM (`$0000-$07FF`) whose index is not proved to
+stay within the inferred buffer extent, recovers inline jump-table dispatch
+sites without stopping at the first non-PRG entry, and traces multi-hop chains
+from unsafe RAM writes to unguarded dispatch selectors.
+
+```sh
+cargo run --release -p search-harness -- glitch-scan game/eight-is-a-crowd.nes
+```
+
+```text
+schema=nes-glitch-scan schema_version=1 decoded=1174 ram_indexed_stores=49 proven_safe=12 flagged_unsafe=37 confirmed_unbounded=24 dispatch_sites=0 unguarded_ram_dispatches=0 chains=0 watched_index_cells=5 watched_selector_cells=0 json=none
+```
+
+`glitch-search` takes the static targets from `glitch-scan` and runs a seeded,
+time-bounded dynamic search. It profiles baseline behaviour (including hardware
+controller-data RAM addresses via `$4016`/`$4017` reads and idle-volatile bytes),
+hill-climbs watched buffer indices toward overflow, probes `Start`/pause
+sequences when RAM execution is reached, and replays every reported witness from
+power-on on a fresh interpreter to verify it.
+
+```sh
+cargo run --release -p search-harness -- glitch-search game/eight-is-a-crowd.nes --rollout 64 --max-horizon 192 --max-seconds 20 --workers 12 --seed 777
+```
+
+```text
+schema=nes-glitch-search schema_version=1 level=level_a_static_unsafe_write static_unsafe_stores=37 static_chains=0 episodes=768 escalation_trials=0 frames=49152 wall_ms=20769 seed=777 workers=12 state_buckets=100 novel_writes=101 oob_writes=59403 anomalies=0 ram_execs=0 ctrl_execs=0 legality=strict-no-contradictory-directions
+  nothing found within search budget.
+```
+
+Every run reports the highest milestone achieved (`none`,
+`level_a_static_unsafe_write`, `level_b_corruption_witnessed`,
+`level_c_ram_execution_witnessed`, or
+`level_c_controller_execution_witnessed`), high-watermarks for watched index
+cells and stores, and an explicit `not_covered` list stating what the search
+budget and input settings did not explore.
+
+To start from an existing movie instead of power-on, pass `--movie <file>` and
+`--start-frame <N>`. Adding `--seed-span <N> --seed-stride <K>` profiles and
+seeds evenly spaced checkpoints across `N` frames of the movie. Pass
+`--output <witness.nesreplay>` to save the highest-ranked verified witness and
+`--json <report.json>` for the full structured report.
+
 ## Super Mario Bros. tools
 
 Most of the other commands study one game, *Super Mario Bros.*, and need your own
