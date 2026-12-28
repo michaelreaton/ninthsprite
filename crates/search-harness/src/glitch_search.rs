@@ -230,6 +230,13 @@ pub struct GlitchSearchCoverage {
     /// Highest observed values `(ram_addr, baseline_max, search_max)` for statically
     /// discovered watched index cells.
     pub watched_index_high_watermarks: Vec<(u16, Option<u8>, Option<u8>)>,
+    /// Maximum multi-hop corruption chain depth reached (`0` = none, `1` = first
+    /// watched index/selector cell corrupted, `2+` = downstream watched cell also
+    /// corrupted along the same lineage).
+    pub max_corruption_chain_depth: u8,
+    /// Largest byte value written to each corrupted watched index/selector cell
+    /// by a novel out-of-bounds store (`(ram_addr, max_corrupted_byte)`).
+    pub corrupted_cell_max_values: Vec<(u16, u8)>,
     /// Explicit boundaries describing what this search did NOT cover.
     pub not_covered: Vec<String>,
 }
@@ -311,6 +318,9 @@ struct SearchModel {
     /// For watched dispatch selector cells, the minimum static table length
     /// across unguarded RAM-capable dispatches reading that cell (`u16::MAX` if none).
     selector_min_table_len: [u16; 2048],
+    /// For each watched index cell that feeds a downstream static chain hop,
+    /// the minimum offset needed on that downstream hop (`0` if none).
+    cell_downstream_required_offset: [u16; 2048],
     /// Baseline bloom of writer PCs per RAM address (`(pc_hash & 63)`).
     baseline_writer_bloom: [u64; 2048],
     /// Baseline 256-bit value mask per watched index/selector cell.
@@ -329,6 +339,7 @@ impl SearchModel {
         let mut store_by_pc = vec![u16::MAX; 65536];
         let mut cell_flags = [0_u8; 2048];
         let mut selector_min_table_len = [u16::MAX; 2048];
+        let mut cell_downstream_required_offset = [0_u16; 2048];
 
         for store in &scan.unsafe_ram_stores {
             if let Ok(idx) = u16::try_from(watched_stores.len()) {
@@ -346,6 +357,18 @@ impl SearchModel {
                         risk_tier: store.risk_tier,
                         confirmed_unbounded_index: store.confirmed_unbounded_index,
                     });
+                }
+            }
+        }
+        for chain in &scan.corruption_chains {
+            for win in chain.hops.windows(2) {
+                let cell_slot = usize::from(win[0].corrupted_cell & 0x07FF);
+                let next_req = u16::from(win[1].required_offset);
+                if next_req > 0
+                    && (cell_downstream_required_offset[cell_slot] == 0
+                        || next_req < cell_downstream_required_offset[cell_slot])
+                {
+                    cell_downstream_required_offset[cell_slot] = next_req;
                 }
             }
         }
@@ -374,6 +397,7 @@ impl SearchModel {
             store_by_pc,
             cell_flags,
             selector_min_table_len,
+            cell_downstream_required_offset,
             baseline_writer_bloom: [0_u64; 2048],
             baseline_cell_values: BTreeMap::new(),
             baseline_store_max,
@@ -464,8 +488,8 @@ struct CorpusSeed {
     level: GlitchAchievementLevel,
     /// Whether this seed directly follows a buffer high-watermark or corruption.
     is_corruption_seed: bool,
-    /// Distinct corruption count reached along this seed's lineage.
-    corruption_depth: u8,
+    /// Distinct watched index/selector cells corrupted along this seed's lineage.
+    corrupted_cells: Vec<u16>,
     /// Optional watched RAM cell that motivated this seed (for per-cell diversity quota).
     source_cell: Option<u16>,
     /// Per-cell highest watched-index value achieved along this seed's lineage.
@@ -482,8 +506,10 @@ struct RawWitness {
     value: u8,
     offset: Option<u16>,
     inferred_extent: Option<u16>,
-    /// Lower rank = higher impact (`0` = oob selector, `1` = watched index/selector/spill target, `2` = other).
+    /// Lower rank = higher impact (`0` = oob selector or depth>=2, `1` = watched index/selector/spill target, `2` = other).
     impact_rank: u8,
+    /// Distinct corruption chain depth reached when this witness occurred.
+    corruption_depth: u8,
     suffix_inputs: Vec<FrameInput>,
 }
 
@@ -499,6 +525,10 @@ struct EpisodeResult {
     store_peaks: Vec<(usize, u16)>,
     /// `(index_ram_addr, max_val)` updates seen on watched index cells.
     index_peaks: Vec<(u16, u8)>,
+    /// `(corrupted_ram_addr, max_corrupted_byte)` updates seen on novel OOB writes.
+    corrupted_value_peaks: Vec<(u16, u8)>,
+    /// Highest corruption chain depth reached in this episode.
+    max_corruption_depth: u8,
     /// Novel `(writer_pc, ram_addr)` pairs seen in this episode.
     novel_writes: Vec<(u16, u16)>,
     /// Candidate corpus seeds harvested during this episode.
@@ -581,7 +611,7 @@ pub fn run_glitch_search(
         priority: 12,
         level: GlitchAchievementLevel::None,
         is_corruption_seed: false,
-        corruption_depth: 0,
+        corrupted_cells: Vec::new(),
         source_cell: None,
     }];
     let mut visited_state_hashes: BTreeSet<u64> = BTreeSet::new();
@@ -597,7 +627,7 @@ pub fn run_glitch_search(
             priority: 12,
             level: GlitchAchievementLevel::None,
             is_corruption_seed: false,
-            corruption_depth: 0,
+            corrupted_cells: Vec::new(),
             source_cell: None,
         });
     }
@@ -617,6 +647,8 @@ pub fn run_glitch_search(
         }
     }
     let mut global_index_max: BTreeMap<u16, u8> = baseline_index_max.clone();
+    let mut global_corrupted_max: BTreeMap<u16, u8> = BTreeMap::new();
+    let mut max_corruption_chain_depth = 0_u8;
     let mut global_novel_writes: BTreeSet<(u16, u16)> = BTreeSet::new();
     let mut total_frames_simulated = 0_u64;
     let mut max_horizon_reached = 0_usize;
@@ -628,7 +660,6 @@ pub fn run_glitch_search(
     let mut escalation_trials_run = 0_usize;
 
     let mut distinct_corruptions: Vec<RawWitness> = Vec::new();
-    let mut seen_corruption_keys: BTreeSet<(u16, u16)> = BTreeSet::new();
     let mut best_ram_exec: Option<RawWitness> = None;
     let mut best_controller_exec: Option<RawWitness> = None;
 
@@ -689,6 +720,7 @@ pub fn run_glitch_search(
             total_index_anomalies = total_index_anomalies.saturating_add(res.index_anomalies);
             total_ram_execs = total_ram_execs.saturating_add(res.ram_execs);
             total_controller_execs = total_controller_execs.saturating_add(res.controller_execs);
+            max_corruption_chain_depth = max_corruption_chain_depth.max(res.max_corruption_depth);
 
             for (store_idx, peak) in res.store_peaks {
                 if global_store_max[store_idx].is_none_or(|cur| peak > cur) {
@@ -703,22 +735,59 @@ pub fn run_glitch_search(
                     global_index_max.insert(cell, peak_val);
                 }
             }
+            for (cell, cval) in res.corrupted_value_peaks {
+                if global_corrupted_max
+                    .get(&cell)
+                    .is_none_or(|&cur| cval > cur)
+                {
+                    global_corrupted_max.insert(cell, cval);
+                }
+            }
             for pair in res.novel_writes {
                 global_novel_writes.insert(pair);
             }
 
             for w in res.corruptions {
-                if seen_corruption_keys.insert((w.pc, w.address)) {
-                    if distinct_corruptions.len() < 16 {
-                        distinct_corruptions.push(w);
-                    } else if let Some((worst_idx, worst)) = distinct_corruptions
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|(_, entry)| entry.impact_rank)
-                    {
-                        if w.impact_rank < worst.impact_rank {
-                            distinct_corruptions[worst_idx] = w;
-                        }
+                if let Some(existing) = distinct_corruptions
+                    .iter_mut()
+                    .find(|e| e.pc == w.pc && e.address == w.address)
+                {
+                    let better = (
+                        w.corruption_depth,
+                        std::cmp::Reverse(w.impact_rank),
+                        w.value,
+                    ) > (
+                        existing.corruption_depth,
+                        std::cmp::Reverse(existing.impact_rank),
+                        existing.value,
+                    );
+                    if better {
+                        *existing = w;
+                    }
+                } else if distinct_corruptions.len() < 16 {
+                    distinct_corruptions.push(w);
+                } else if let Some((worst_idx, worst)) = distinct_corruptions
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, entry)| {
+                        (
+                            entry.corruption_depth,
+                            std::cmp::Reverse(entry.impact_rank),
+                            entry.value,
+                        )
+                    })
+                {
+                    let better = (
+                        w.corruption_depth,
+                        std::cmp::Reverse(w.impact_rank),
+                        w.value,
+                    ) > (
+                        worst.corruption_depth,
+                        std::cmp::Reverse(worst.impact_rank),
+                        worst.value,
+                    );
+                    if better {
+                        distinct_corruptions[worst_idx] = w;
                     }
                 }
             }
@@ -780,9 +849,19 @@ pub fn run_glitch_search(
         }
     }
 
-    // Sort distinct corruptions by impact rank so high-value index/selector
-    // corruptions always appear first and drive `best_replay`.
-    distinct_corruptions.sort_by_key(|w| (w.impact_rank, w.prefix_len + w.relative_frame, w.pc));
+    // Sort distinct corruptions by chain depth DESC, impact rank ASC, corrupted value DESC.
+    distinct_corruptions.sort_by(|left, right| {
+        right
+            .corruption_depth
+            .cmp(&left.corruption_depth)
+            .then_with(|| left.impact_rank.cmp(&right.impact_rank))
+            .then_with(|| right.value.cmp(&left.value))
+            .then_with(|| {
+                (left.prefix_len + left.relative_frame)
+                    .cmp(&(right.prefix_len + right.relative_frame))
+            })
+            .then_with(|| left.pc.cmp(&right.pc))
+    });
 
     // Phase 4: independently verify every discovered witness from power-on on a
     // fresh reference interpreter machine (headless, in parallel).
@@ -984,6 +1063,8 @@ pub fn run_glitch_search(
             controller_data_addresses: model.controller_cells,
             store_high_watermarks,
             watched_index_high_watermarks,
+            max_corruption_chain_depth,
+            corrupted_cell_max_values: global_corrupted_max.into_iter().collect(),
             not_covered,
         },
     };
@@ -1511,6 +1592,8 @@ fn run_one_episode(
             controller_execs: 0,
             store_peaks: Vec::new(),
             index_peaks: Vec::new(),
+            corrupted_value_peaks: Vec::new(),
+            max_corruption_depth: u8::try_from(parent.corrupted_cells.len()).unwrap_or(u8::MAX),
             novel_writes: Vec::new(),
             new_seeds: Vec::new(),
             corruptions: Vec::new(),
@@ -1528,10 +1611,12 @@ fn run_one_episode(
     let mut local_index_max: BTreeMap<u16, u8> = global_index_max.clone();
     let mut store_peaks: Vec<(usize, u16)> = Vec::new();
     let mut index_peaks: Vec<(u16, u8)> = Vec::new();
+    let mut corrupted_value_peaks: Vec<(u16, u8)> = Vec::new();
     let mut novel_writes: Vec<(u16, u16)> = Vec::new();
     let mut new_seeds: Vec<(u64, CorpusSeed)> = Vec::new();
     let mut corruptions: Vec<RawWitness> = Vec::new();
-    let mut ep_corruption_keys: BTreeSet<(u16, u16)> = BTreeSet::new();
+    let mut ep_corrupted_cells: Vec<u16> = parent.corrupted_cells.clone();
+    let mut max_corruption_depth: u8 = u8::try_from(ep_corrupted_cells.len()).unwrap_or(u8::MAX);
     let mut ram_exec: Option<RawWitness> = None;
     let mut controller_exec: Option<RawWitness> = None;
 
@@ -1559,6 +1644,8 @@ fn run_one_episode(
         let mut frame_peak_cell: Option<u16> = None;
         let mut frame_hit_corruption = false;
         let mut frame_hit_high_value_corruption = false;
+        let mut frame_corrupted_val: u8 = 0;
+        let mut frame_corrupted_cell: Option<u16> = None;
         let mut frame_hit_ram_exec = false;
         let mut frame_hit_ctrl_exec = false;
         let mut frame_oob_detail: Option<(u16, u16, u8, u16, u16, u8)> = None;
@@ -1589,14 +1676,13 @@ fn run_one_episode(
 
                 let store_idx_raw = model.store_by_pc[usize::from(step.pc_before)];
                 let bloom_bit = writer_bloom_bit(step.pc_before);
-                let is_indexed_or_indirect_write = matches!(
+                // Indexed stores (`ZpX`, `ZpY`, `AbX`, `AbY`) with `store_idx_raw == u16::MAX`
+                // were proved safe by static analysis and must not be flagged as out-of-bounds
+                // corruptions; only unanalyzed indirect pointer stores (`($zp,X)` / `($zp),Y`)
+                // fall back here.
+                let is_indirect_write = matches!(
                     step.info.mode,
-                    AddressMode::ZeroPageX
-                        | AddressMode::ZeroPageY
-                        | AddressMode::AbsoluteX
-                        | AddressMode::AbsoluteY
-                        | AddressMode::IndexedIndirectX
-                        | AddressMode::IndirectIndexedY
+                    AddressMode::IndexedIndirectX | AddressMode::IndirectIndexedY
                 );
 
                 for acc in &m.last_accesses {
@@ -1642,7 +1728,14 @@ fn run_one_episode(
                                     frame_hit_corruption = true;
                                     frame_hit_high_value_corruption = true;
                                     frame_peak_cell = Some(ram_addr);
-                                    if frame_oob_detail.is_none_or(|d| 1 < d.5) {
+                                    if acc.value >= frame_corrupted_val {
+                                        frame_corrupted_val = acc.value;
+                                        frame_corrupted_cell = Some(ram_addr);
+                                    }
+                                    corrupted_value_peaks.push((ram_addr, acc.value));
+                                    if frame_oob_detail
+                                        .is_none_or(|d| 1 < d.5 || (1 == d.5 && acc.value > d.2))
+                                    {
                                         frame_oob_detail = Some((
                                             step.pc_before,
                                             ram_addr,
@@ -1715,7 +1808,7 @@ fn run_one_episode(
                                 >= model.selector_min_table_len[usize::from(ram_addr)]
                             && unseen_val;
                         let is_oob_or_indirect = if store_idx_raw == u16::MAX {
-                            is_indexed_or_indirect_write
+                            is_indirect_write
                         } else {
                             let sidx = usize::from(store_idx_raw);
                             let store = &model.watched_stores[sidx];
@@ -1727,7 +1820,14 @@ fn run_one_episode(
                             frame_hit_corruption = true;
                             frame_hit_high_value_corruption = true;
                             frame_peak_cell = Some(ram_addr);
-                            if frame_anom_detail.is_none_or(|d| 1 < d.4) {
+                            if acc.value >= frame_corrupted_val {
+                                frame_corrupted_val = acc.value;
+                                frame_corrupted_cell = Some(ram_addr);
+                            }
+                            corrupted_value_peaks.push((ram_addr, acc.value));
+                            if frame_anom_detail
+                                .is_none_or(|d| 1 < d.4 || (1 == d.4 && acc.value > d.3))
+                            {
                                 frame_anom_detail = Some((
                                     "novel_index_or_selector_write",
                                     step.pc_before,
@@ -1741,6 +1841,9 @@ fn run_one_episode(
                             frame_hit_corruption = true;
                             frame_hit_high_value_corruption = true;
                             frame_peak_cell = Some(ram_addr);
+                            frame_corrupted_val = frame_corrupted_val.max(acc.value);
+                            frame_corrupted_cell = Some(ram_addr);
+                            corrupted_value_peaks.push((ram_addr, acc.value));
                             if frame_anom_detail.is_none_or(|d| 0 < d.4) {
                                 frame_anom_detail = Some((
                                     "oob_selector_value",
@@ -1777,6 +1880,7 @@ fn run_one_episode(
                         offset: None,
                         inferred_extent: None,
                         impact_rank: 0,
+                        corruption_depth: max_corruption_depth,
                         suffix_inputs: suffix.clone(),
                     });
                 }
@@ -1793,6 +1897,7 @@ fn run_one_episode(
                         offset: None,
                         inferred_extent: None,
                         impact_rank: 0,
+                        corruption_depth: max_corruption_depth,
                         suffix_inputs: suffix.clone(),
                     });
                 }
@@ -1812,6 +1917,7 @@ fn run_one_episode(
                     offset: None,
                     inferred_extent: None,
                     impact_rank: 0,
+                    corruption_depth: max_corruption_depth,
                     suffix_inputs: suffix.clone(),
                 });
             }
@@ -1828,13 +1934,37 @@ fn run_one_episode(
                     offset: None,
                     inferred_extent: None,
                     impact_rank: 0,
+                    corruption_depth: max_corruption_depth,
                     suffix_inputs: suffix.clone(),
                 });
             }
         }
+        if frame_hit_high_value_corruption {
+            if let Some(cell) = frame_corrupted_cell {
+                if !ep_corrupted_cells.contains(&cell) {
+                    ep_corrupted_cells.push(cell);
+                }
+            }
+            let cur_depth = u8::try_from(ep_corrupted_cells.len()).unwrap_or(u8::MAX);
+            max_corruption_depth = max_corruption_depth.max(cur_depth);
+        }
         if frame_hit_corruption && corruptions.len() < 4 {
+            let cur_depth = u8::try_from(ep_corrupted_cells.len()).unwrap_or(1).max(1);
             if let Some((pc, addr, val, off, ext, rank)) = frame_oob_detail {
-                if ep_corruption_keys.insert((pc, addr)) {
+                let adj_rank = if cur_depth >= 2 { 0 } else { rank };
+                if let Some(existing) = corruptions
+                    .iter_mut()
+                    .find(|w| w.pc == pc && w.address == addr)
+                {
+                    if (cur_depth, val) > (existing.corruption_depth, existing.value) {
+                        existing.value = val;
+                        existing.offset = Some(off);
+                        existing.relative_frame = rel_frame;
+                        existing.impact_rank = adj_rank;
+                        existing.corruption_depth = cur_depth;
+                        existing.suffix_inputs.clone_from(&suffix);
+                    }
+                } else {
                     corruptions.push(RawWitness {
                         kind: "oob_ram_write",
                         prefix_len: parent.prefix_len,
@@ -1844,12 +1974,25 @@ fn run_one_episode(
                         value: val,
                         offset: Some(off),
                         inferred_extent: Some(ext),
-                        impact_rank: rank,
+                        impact_rank: adj_rank,
+                        corruption_depth: cur_depth,
                         suffix_inputs: suffix.clone(),
                     });
                 }
             } else if let Some((kind, pc, addr, val, rank)) = frame_anom_detail {
-                if ep_corruption_keys.insert((pc, addr)) {
+                let adj_rank = if cur_depth >= 2 { 0 } else { rank };
+                if let Some(existing) = corruptions
+                    .iter_mut()
+                    .find(|w| w.pc == pc && w.address == addr)
+                {
+                    if (cur_depth, val) > (existing.corruption_depth, existing.value) {
+                        existing.value = val;
+                        existing.relative_frame = rel_frame;
+                        existing.impact_rank = adj_rank;
+                        existing.corruption_depth = cur_depth;
+                        existing.suffix_inputs.clone_from(&suffix);
+                    }
+                } else {
                     corruptions.push(RawWitness {
                         kind,
                         prefix_len: parent.prefix_len,
@@ -1859,7 +2002,8 @@ fn run_one_episode(
                         value: val,
                         offset: None,
                         inferred_extent: None,
-                        impact_rank: rank,
+                        impact_rank: adj_rank,
+                        corruption_depth: cur_depth,
                         suffix_inputs: suffix.clone(),
                     });
                 }
@@ -1869,16 +2013,25 @@ fn run_one_episode(
         if (frame_hit_high_value_corruption || frame_hit_index_peak || frame_hit_index_step)
             && new_seeds.len() < 4
         {
-            let next_depth = if frame_hit_high_value_corruption {
-                parent.corruption_depth.saturating_add(1)
-            } else {
-                parent.corruption_depth
-            };
+            let cur_depth = u8::try_from(ep_corrupted_cells.len()).unwrap_or(u8::MAX);
             let prio = if frame_hit_high_value_corruption {
-                if next_depth >= 2 {
-                    450
+                let downstream_req = frame_corrupted_cell
+                    .map_or(0, |c| model.cell_downstream_required_offset[usize::from(c)]);
+                let value_bonus = u32::from(frame_corrupted_val) * 2;
+                let req_bonus = if downstream_req > 0
+                    && u16::from(frame_corrupted_val) >= downstream_req
+                {
+                    300
+                } else if downstream_req > 0 && u16::from(frame_corrupted_val) * 2 >= downstream_req
+                {
+                    120
                 } else {
-                    340
+                    0
+                };
+                if cur_depth >= 2 {
+                    600 + value_bonus + req_bonus
+                } else {
+                    340 + value_bonus + req_bonus
                 }
             } else if frame_hit_index_peak {
                 260
@@ -1899,7 +2052,7 @@ fn run_one_episode(
                         parent.level
                     },
                     is_corruption_seed: true,
-                    corruption_depth: next_depth,
+                    corrupted_cells: ep_corrupted_cells.clone(),
                     source_cell: frame_peak_cell,
                     lineage_cell_peaks: lineage_peaks.clone(),
                 },
@@ -1922,7 +2075,7 @@ fn run_one_episode(
                             priority: prio,
                             level: parent.level,
                             is_corruption_seed: true,
-                            corruption_depth: parent.corruption_depth,
+                            corrupted_cells: parent.corrupted_cells.clone(),
                             source_cell: frame_peak_cell,
                             lineage_cell_peaks: lineage_peaks.clone(),
                         },
@@ -1945,7 +2098,7 @@ fn run_one_episode(
                         parent.level
                     },
                     is_corruption_seed: true,
-                    corruption_depth: parent.corruption_depth,
+                    corrupted_cells: ep_corrupted_cells.clone(),
                     source_cell: frame_peak_cell,
                     lineage_cell_peaks: lineage_peaks.clone(),
                 },
@@ -1966,7 +2119,7 @@ fn run_one_episode(
                             priority: peak_prio,
                             level: parent.level,
                             is_corruption_seed: true,
-                            corruption_depth: parent.corruption_depth,
+                            corrupted_cells: parent.corrupted_cells.clone(),
                             source_cell: frame_peak_cell,
                             lineage_cell_peaks: lineage_peaks.clone(),
                         },
@@ -1999,7 +2152,7 @@ fn run_one_episode(
                 priority: if novel_writes.is_empty() { 8 } else { 22 },
                 level: parent.level,
                 is_corruption_seed: false,
-                corruption_depth: parent.corruption_depth,
+                corrupted_cells: ep_corrupted_cells,
                 source_cell: None,
                 lineage_cell_peaks: lineage_peaks,
             },
@@ -2015,6 +2168,8 @@ fn run_one_episode(
         controller_execs,
         store_peaks,
         index_peaks,
+        corrupted_value_peaks,
+        max_corruption_depth,
         novel_writes,
         new_seeds,
         corruptions,
@@ -2120,6 +2275,7 @@ fn run_ram_exec_escalation(
                         offset: None,
                         inferred_extent: None,
                         impact_rank: 0,
+                        corruption_depth: ram_witness.corruption_depth,
                         suffix_inputs: seq[..=idx].to_vec(),
                     });
                     break;
@@ -2266,7 +2422,9 @@ fn verify_witness_from_power_on(
 #[cfg(test)]
 mod tests {
     use super::{run_glitch_search, GlitchAchievementLevel, GlitchSearchConfig};
-    use crate::glitch_scan::synthetic_roms::build_buffer_overflow_test_rom;
+    use crate::glitch_scan::synthetic_roms::{
+        build_buffer_overflow_test_rom, build_indirect_jump_zp_wrap_test_rom,
+    };
     use nes_core::LegalityMode;
 
     #[test]
@@ -2344,6 +2502,78 @@ mod tests {
         assert!(outcome.best_replay.is_none());
         assert_eq!(outcome.report.coverage.episodes_run, 80);
         assert!(outcome.report.coverage.frames_simulated > 0);
+        assert!(!outcome.report.coverage.not_covered.is_empty());
+    }
+
+    #[test]
+    fn dynamic_search_finds_indirect_jmp_slot_loop_bug_to_controller_execution() {
+        let rom_bytes = build_indirect_jump_zp_wrap_test_rom(false);
+        let config = GlitchSearchConfig {
+            seed: 42,
+            max_seconds: 15.0,
+            max_episodes: 400,
+            max_total_frames: 0,
+            rollout_frames: 32,
+            max_horizon_frames: 64,
+            instruction_limit_per_frame: 20_000,
+            legality_mode: LegalityMode::StrictNoContradictoryDirections,
+            allow_p2: false,
+            allow_start_select: true,
+            max_corpus_size: 64,
+            stop_on_controller_exec: true,
+            stop_on_ram_exec: false,
+            ..GlitchSearchConfig::default()
+        };
+
+        let outcome = run_glitch_search(&rom_bytes, None, 0, "power_on".to_string(), &config)
+            .expect("glitch search completes");
+
+        assert_eq!(
+            outcome.report.level_reached,
+            GlitchAchievementLevel::ControllerExecutionWitnessed,
+            "expected Level C controller execution on indirect-jmp slot-loop ROM, got {:?} (coverage={:?})",
+            outcome.report.level_reached,
+            outcome.report.coverage
+        );
+        let ctrl = outcome
+            .report
+            .controller_execution_witness
+            .expect("controller witness present");
+        assert!(ctrl.verified_from_power_on);
+        assert_eq!(ctrl.address, 0x0010);
+        assert!(outcome.best_replay.is_some());
+    }
+
+    #[test]
+    fn dynamic_search_reports_nothing_on_guarded_indirect_jmp_twin_rom() {
+        let rom_bytes = build_indirect_jump_zp_wrap_test_rom(true);
+        let config = GlitchSearchConfig {
+            seed: 42,
+            max_seconds: 10.0,
+            max_episodes: 80,
+            max_total_frames: 0,
+            rollout_frames: 24,
+            max_horizon_frames: 48,
+            instruction_limit_per_frame: 20_000,
+            legality_mode: LegalityMode::StrictNoContradictoryDirections,
+            allow_p2: false,
+            allow_start_select: true,
+            max_corpus_size: 32,
+            stop_on_controller_exec: true,
+            stop_on_ram_exec: false,
+            ..GlitchSearchConfig::default()
+        };
+
+        let outcome = run_glitch_search(&rom_bytes, None, 0, "power_on".to_string(), &config)
+            .expect("glitch search completes");
+
+        assert_eq!(outcome.report.level_reached, GlitchAchievementLevel::None);
+        assert_eq!(outcome.report.static_unsafe_store_count, 0);
+        assert!(outcome.report.corruption_witness.is_none());
+        assert!(outcome.report.ram_execution_witness.is_none());
+        assert!(outcome.report.controller_execution_witness.is_none());
+        assert!(outcome.best_replay.is_none());
+        assert_eq!(outcome.report.coverage.episodes_run, 80);
         assert!(!outcome.report.coverage.not_covered.is_empty());
     }
 }

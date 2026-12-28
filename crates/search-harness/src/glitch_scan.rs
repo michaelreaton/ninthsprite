@@ -103,10 +103,28 @@ pub struct UnsafeRamStore {
     /// True when the index comes from an unguarded accumulator RAM cell, a
     /// corruptible RAM cell, or an unbounded scan loop (highest confidence).
     pub confirmed_unbounded_index: bool,
+    /// True when the index origin is an unbounded loop or a dedicated RAM index
+    /// variable (not a heavily shared zero-page scratch temporary).
+    pub uses_dedicated_index: bool,
+    /// Smallest effective index offset required to spill onto any high-value
+    /// target (watched index cell, dispatch selector, or indirect jump pointer).
+    pub min_high_value_spill_offset: Option<u16>,
     /// Risk tier: `1` reaches a dispatch selector or indirect pointer (directly
     /// or via chained index cells), `2` corrupts another store's index cell,
     /// `3` overflows into other referenced RAM variables.
     pub risk_tier: u8,
+}
+
+/// Static summary of a standalone `JMP ($ram_ptr)` indirect jump through
+/// internal RAM (excluding internal `JMP ($zp)` inside `JumpEngine` helpers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndirectJumpSite {
+    /// Address of the `JMP ($ptr)` instruction.
+    pub jmp_address: u16,
+    /// Canonical internal-RAM address of the low pointer byte (`$0000-$07FF`).
+    pub pointer_lo: u16,
+    /// Canonical internal-RAM address of the high pointer byte (6502 page-wrap).
+    pub pointer_hi: u16,
 }
 
 /// How an inline-table dispatcher receives its accumulator selector.
@@ -221,10 +239,22 @@ pub struct GlitchScanCoverage {
     pub proven_safe_stores: usize,
     /// Indexed internal-RAM stores flagged as unsafe or unbounded.
     pub flagged_unsafe_stores: usize,
+    /// High-confidence confirmed leads using a dedicated non-scratch index cell
+    /// or an unbounded loop.
+    pub confirmed_dedicated_leads: usize,
+    /// Confirmed stores whose index comes from a heavily shared zero-page
+    /// scratch temporary (`< $0010` with `> 12` direct writers).
+    pub confirmed_scratch_index_stores: usize,
+    /// Stores whose index register could neither be proved safe nor traced to
+    /// an accumulator/loop/corruptible cell; NOT proved safe, omitted from
+    /// chain enumeration and ranked below confirmed leads.
+    pub unproven_register_stores: usize,
     /// Inline-table dispatch sites analyzed.
     pub dispatch_sites_analyzed: usize,
     /// Unguarded dispatch sites with at least one internal-RAM target.
     pub unguarded_ram_dispatch_sites: usize,
+    /// Standalone `JMP ($ram_ptr)` indirect-jump sites analyzed.
+    pub indirect_jump_sites_analyzed: usize,
     /// Explicit scope limitations not covered by static analysis alone.
     pub not_covered: Vec<&'static str>,
 }
@@ -238,11 +268,14 @@ pub struct GlitchScanReport {
     pub schema_version: u32,
     /// SHA-256 of the scanned ROM file.
     pub rom_sha256: String,
-    /// Flagged unsafe indexed RAM stores, sorted by risk tier then PC.
+    /// Flagged unsafe indexed RAM stores, sorted by confidence, tier, and spill distance.
     pub unsafe_ram_stores: Vec<UnsafeRamStore>,
     /// All inline-table dispatch sites with recovered selectors and full RAM targets.
     pub dispatch_sites: Vec<DispatchSiteScan>,
-    /// Multi-hop chains linking unsafe RAM stores to unguarded RAM-capable dispatches.
+    /// Standalone `JMP ($ram_ptr)` indirect-jump sites through internal RAM.
+    pub indirect_jump_sites: Vec<IndirectJumpSite>,
+    /// Multi-hop chains linking confirmed unsafe RAM stores to unguarded
+    /// RAM-capable dispatches or indirect-jump pointers.
     pub corruption_chains: Vec<CorruptionChain>,
     /// RAM cells statically identified as index variables of unsafe stores.
     pub watched_index_cells: Vec<u16>,
@@ -275,6 +308,7 @@ pub fn scan_ram_glitches_for_image(
         analyse_registers_interprocedural(prg, &decoded, &dispatchers, None);
 
     let dispatch_sites = scan_dispatch_sites(prg, &decoded, &dispatchers, &inter_regs);
+    let indirect_jump_sites = scan_indirect_jump_sites(&decoded, &dispatchers);
     let (ram_layout_direct, ram_layout_indexed) = collect_ram_boundaries(&decoded);
     let direct_writers = collect_direct_ram_writers(&decoded, &inter_regs);
     let oam_dma_pages = detect_oam_dma_pages(&decoded, &inter_regs);
@@ -453,6 +487,16 @@ pub fn scan_ram_glitches_for_image(
                 IndexOrigin::UnboundedLoop { .. } => true,
                 IndexOrigin::UnprovenRegister => false,
             };
+            let uses_dedicated_index = match &origin {
+                IndexOrigin::RamCell { address, .. } => {
+                    let writer_count = direct_writers
+                        .get(address)
+                        .map_or(0, |info| info.direct_writer_count);
+                    !(*address < 0x0010 && writer_count > 12)
+                }
+                IndexOrigin::UnboundedLoop { .. } => true,
+                IndexOrigin::UnprovenRegister => false,
+            };
             UnsafeRamStore {
                 pc: store.pc,
                 physical_prg_offset: store.physical_prg_offset,
@@ -466,6 +510,8 @@ pub fn scan_ram_glitches_for_image(
                 index_origin: origin,
                 high_value_spill_targets: Vec::new(),
                 confirmed_unbounded_index,
+                uses_dedicated_index,
+                min_high_value_spill_offset: None,
                 risk_tier: 3,
             }
         })
@@ -473,16 +519,12 @@ pub fn scan_ram_glitches_for_image(
 
     // Collect watched index cells (from unsafe stores, excluding heavily shared
     // zero-page scratch temporaries) and selector cells (from unguarded
-    // RAM-capable dispatches).
+    // RAM-capable dispatches and standalone indirect jumps through RAM).
     let mut index_cell_to_stores: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
     let mut watched_index_set: BTreeSet<u16> = BTreeSet::new();
     for (idx, store) in unsafe_ram_stores.iter().enumerate() {
         if let IndexOrigin::RamCell { address, .. } = store.index_origin {
-            let writer_count = direct_writers
-                .get(&address)
-                .map_or(0, |info| info.direct_writer_count);
-            let is_zp_scratch = address < 0x0010 && writer_count > 12;
-            if !is_zp_scratch {
+            if store.uses_dedicated_index {
                 watched_index_set.insert(address);
                 index_cell_to_stores.entry(address).or_default().push(idx);
             }
@@ -490,6 +532,7 @@ pub fn scan_ram_glitches_for_image(
     }
 
     let mut selector_cell_to_dispatches: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    let mut selector_cell_to_indirect_jmps: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
     let mut watched_selector_set: BTreeSet<u16> = BTreeSet::new();
     for (d_idx, site) in dispatch_sites.iter().enumerate() {
         if !site.unguarded || site.internal_ram_targets.is_empty() {
@@ -516,6 +559,18 @@ pub fn scan_ram_glitches_for_image(
             DispatchSelectorOrigin::ComputedOrInherited { .. } => {}
         }
     }
+    for (j_idx, site) in indirect_jump_sites.iter().enumerate() {
+        watched_selector_set.insert(site.pointer_lo);
+        watched_selector_set.insert(site.pointer_hi);
+        selector_cell_to_indirect_jmps
+            .entry(site.pointer_lo)
+            .or_default()
+            .push(j_idx);
+        selector_cell_to_indirect_jmps
+            .entry(site.pointer_hi)
+            .or_default()
+            .push(j_idx);
+    }
 
     let interesting_cells: BTreeSet<u16> = watched_index_set
         .union(&watched_selector_set)
@@ -524,29 +579,51 @@ pub fn scan_ram_glitches_for_image(
 
     for store in &mut unsafe_ram_stores {
         let mut targets = Vec::new();
+        let mut min_off: Option<u16> = None;
         for &cell in &interesting_cells {
-            if spill_offset_for_store(store, cell).is_some() {
+            if let Some(off) = spill_offset_for_store(store, cell) {
                 targets.push(cell);
+                let off16 = u16::from(off);
+                min_off = Some(min_off.map_or(off16, |cur| cur.min(off16)));
             }
         }
         store.high_value_spill_targets = targets;
+        store.min_high_value_spill_offset = min_off;
     }
 
-    // Discover multi-hop corruption chains (Store -> index_cell -> Store -> ... -> Dispatch).
+    // Discover multi-hop corruption chains from confirmed unbounded/corruptible
+    // stores to unguarded RAM-capable dispatches and indirect jumps.
     let corruption_chains = build_corruption_chains(
         &unsafe_ram_stores,
         &dispatch_sites,
+        &indirect_jump_sites,
         &index_cell_to_stores,
         &selector_cell_to_dispatches,
+        &selector_cell_to_indirect_jmps,
     );
 
-    let chain_member_pcs: BTreeSet<u16> = corruption_chains
-        .iter()
-        .flat_map(|chain| chain.hops.iter().map(|hop| hop.store_pc))
-        .collect();
+    let mut chain_member_groups: BTreeSet<(u16, Option<u16>)> = BTreeSet::new();
+    let store_by_pc_map: BTreeMap<u16, &UnsafeRamStore> =
+        unsafe_ram_stores.iter().map(|s| (s.pc, s)).collect();
+    for chain in &corruption_chains {
+        for hop in &chain.hops {
+            let origin_cell = store_by_pc_map.get(&hop.store_pc).and_then(|s| {
+                if let IndexOrigin::RamCell { address, .. } = s.index_origin {
+                    Some(address)
+                } else {
+                    None
+                }
+            });
+            chain_member_groups.insert((hop.base, origin_cell));
+        }
+    }
 
     for store in &mut unsafe_ram_stores {
-        if chain_member_pcs.contains(&store.pc)
+        let origin_cell = match store.index_origin {
+            IndexOrigin::RamCell { address, .. } => Some(address),
+            _ => None,
+        };
+        if chain_member_groups.contains(&(store.base, origin_cell))
             || store
                 .high_value_spill_targets
                 .iter()
@@ -561,16 +638,32 @@ pub fn scan_ram_glitches_for_image(
     }
 
     unsafe_ram_stores.sort_by(|left, right| {
-        left.risk_tier
-            .cmp(&right.risk_tier)
+        right
+            .confirmed_unbounded_index
+            .cmp(&left.confirmed_unbounded_index)
+            .then_with(|| right.uses_dedicated_index.cmp(&left.uses_dedicated_index))
+            .then_with(|| left.risk_tier.cmp(&right.risk_tier))
             .then_with(|| {
-                right
-                    .confirmed_unbounded_index
-                    .cmp(&left.confirmed_unbounded_index)
+                left.min_high_value_spill_offset
+                    .unwrap_or(u16::MAX)
+                    .cmp(&right.min_high_value_spill_offset.unwrap_or(u16::MAX))
             })
             .then_with(|| left.base.cmp(&right.base))
             .then_with(|| left.pc.cmp(&right.pc))
     });
+
+    let confirmed_dedicated_leads = unsafe_ram_stores
+        .iter()
+        .filter(|s| s.confirmed_unbounded_index && s.uses_dedicated_index)
+        .count();
+    let confirmed_scratch_index_stores = unsafe_ram_stores
+        .iter()
+        .filter(|s| s.confirmed_unbounded_index && !s.uses_dedicated_index)
+        .count();
+    let unproven_register_stores = unsafe_ram_stores
+        .iter()
+        .filter(|s| !s.confirmed_unbounded_index)
+        .count();
 
     let unguarded_ram_dispatch_sites = dispatch_sites
         .iter()
@@ -584,10 +677,15 @@ pub fn scan_ram_glitches_for_image(
         total_ram_indexed_stores,
         proven_safe_stores,
         flagged_unsafe_stores: unsafe_ram_stores.len(),
+        confirmed_dedicated_leads,
+        confirmed_scratch_index_stores,
+        unproven_register_stores,
         dispatch_sites_analyzed: dispatch_sites.len(),
         unguarded_ram_dispatch_sites,
+        indirect_jump_sites_analyzed: indirect_jump_sites.len(),
         not_covered: vec![
             "static scan does not prove runtime input reachability; run glitch-search to witness concrete inputs",
+            "unproven_register_stores are NOT proved safe; they are ranked below confirmed leads and omitted from chain enumeration because their index origin could not be traced",
             "indirect pointer stores sta ($zp),y are covered separately by scan-write-surface",
             "self-modifying RAM code and non-standard indirect jump helpers are not decoded statically",
             "inferred buffer extents rely on statically decoded RAM references and may be conservative when a buffer has multiple internal sub-fields",
@@ -600,6 +698,7 @@ pub fn scan_ram_glitches_for_image(
         rom_sha256,
         unsafe_ram_stores,
         dispatch_sites,
+        indirect_jump_sites,
         corruption_chains,
         watched_index_cells: watched_index_set.into_iter().collect(),
         watched_selector_cells: watched_selector_set.into_iter().collect(),
@@ -915,21 +1014,29 @@ fn spill_offset_for_store(store: &UnsafeRamStore, target_cell: u16) -> Option<u8
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TrackedLoc {
+    Reg(usize),
+    ScratchCell(u16),
+}
+
+#[allow(clippy::too_many_lines)]
 fn trace_index_origin(
     decoded: &Decoded,
     store_pc: u16,
     reg_idx: usize,
     direct_writers: &BTreeMap<u16, DirectWriterInfo>,
 ) -> IndexOrigin {
-    let mut seen: BTreeSet<u16> = BTreeSet::new();
-    let mut work: VecDeque<(u16, usize, u8)> = VecDeque::new();
-    work.push_back((store_pc, reg_idx, 0));
+    let mut seen: BTreeSet<(u16, TrackedLoc)> = BTreeSet::new();
+    let mut work: VecDeque<(u16, TrackedLoc, u8)> = VecDeque::new();
+    work.push_back((store_pc, TrackedLoc::Reg(reg_idx), 0));
 
-    let mut found_ram_cell: Option<u16> = None;
+    let mut found_dedicated_cell: Option<u16> = None;
+    let mut found_scratch_cell: Option<u16> = None;
     let mut found_loop_step: Option<u16> = None;
 
-    while let Some((cur, tracked_reg, depth)) = work.pop_front() {
-        if depth >= 16 || !seen.insert(cur) {
+    while let Some((cur, tracked, depth)) = work.pop_front() {
+        if depth >= 24 || !seen.insert((cur, tracked)) {
             continue;
         }
         let Some(preds) = decoded.predecessors.get(&cur) else {
@@ -939,42 +1046,87 @@ fn trace_index_origin(
             let Some(&insn) = decoded.insns.get(&prev) else {
                 continue;
             };
-            match (insn.mnemonic, tracked_reg) {
-                ("LDX", X) | ("LDY", Y) | ("LDA", A)
-                    if matches!(insn.mode, Mode::Zp | Mode::Abs) && insn.operand < 0x2000 =>
-                {
-                    if let Some(cell) = ram_alias(insn.operand) {
-                        if found_ram_cell.is_none() {
-                            found_ram_cell = Some(cell);
+            match tracked {
+                TrackedLoc::Reg(tracked_reg) => match (insn.mnemonic, tracked_reg) {
+                    ("LDX", X) | ("LDY", Y) | ("LDA", A)
+                        if matches!(insn.mode, Mode::Zp | Mode::Abs) && insn.operand < 0x2000 =>
+                    {
+                        if let Some(cell) = ram_alias(insn.operand) {
+                            let writer_count = direct_writers
+                                .get(&cell)
+                                .map_or(0, |info| info.direct_writer_count);
+                            let is_zp_scratch = cell < 0x0010 && writer_count > 12;
+                            if is_zp_scratch {
+                                if found_scratch_cell.is_none() {
+                                    found_scratch_cell = Some(cell);
+                                }
+                                // Follow local scratch-temp copy propagation back to the
+                                // dedicated RAM cell or loop that populated this scratch byte.
+                                work.push_back((prev, TrackedLoc::ScratchCell(cell), depth + 1));
+                            } else if found_dedicated_cell.is_none() {
+                                found_dedicated_cell = Some(cell);
+                            }
                         }
                     }
-                }
-                ("TAX", X) | ("TAY", Y) => {
-                    work.push_back((prev, A, depth + 1));
-                }
-                ("TXA", A) => {
-                    work.push_back((prev, X, depth + 1));
-                }
-                ("TYA", A) => {
-                    work.push_back((prev, Y, depth + 1));
-                }
-                ("INX" | "DEX", X) | ("INY" | "DEY", Y) => {
-                    if found_loop_step.is_none() {
-                        found_loop_step = Some(prev);
+                    ("TAX", X) | ("TAY", Y) => {
+                        work.push_back((prev, TrackedLoc::Reg(A), depth + 1));
                     }
-                    work.push_back((prev, tracked_reg, depth + 1));
-                }
-                ("LDX", X) | ("LDY", Y) | ("LDA", A) | ("JSR", _) => {}
-                _ => {
-                    if !writes_reg(insn, tracked_reg) {
-                        work.push_back((prev, tracked_reg, depth + 1));
+                    ("TXA", A) => {
+                        work.push_back((prev, TrackedLoc::Reg(X), depth + 1));
+                    }
+                    ("TYA", A) => {
+                        work.push_back((prev, TrackedLoc::Reg(Y), depth + 1));
+                    }
+                    ("INX" | "DEX", X) | ("INY" | "DEY", Y) => {
+                        if found_loop_step.is_none() {
+                            found_loop_step = Some(prev);
+                        }
+                        work.push_back((prev, TrackedLoc::Reg(tracked_reg), depth + 1));
+                    }
+                    ("LDX", X) | ("LDY", Y) | ("LDA", A) | ("JSR", _) => {}
+                    _ => {
+                        if !writes_reg(insn, tracked_reg) {
+                            work.push_back((prev, TrackedLoc::Reg(tracked_reg), depth + 1));
+                        }
+                    }
+                },
+                TrackedLoc::ScratchCell(cell) => {
+                    if matches!(insn.mode, Mode::Zp | Mode::Abs)
+                        && insn.operand < 0x2000
+                        && ram_alias(insn.operand) == Some(cell)
+                    {
+                        match insn.mnemonic {
+                            "STA" => {
+                                work.push_back((prev, TrackedLoc::Reg(A), depth + 1));
+                                continue;
+                            }
+                            "STX" => {
+                                work.push_back((prev, TrackedLoc::Reg(X), depth + 1));
+                                continue;
+                            }
+                            "STY" => {
+                                work.push_back((prev, TrackedLoc::Reg(Y), depth + 1));
+                                continue;
+                            }
+                            "INC" | "DEC" => {
+                                if found_loop_step.is_none() {
+                                    found_loop_step = Some(prev);
+                                }
+                                work.push_back((prev, TrackedLoc::ScratchCell(cell), depth + 1));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if insn.mnemonic != "JSR" {
+                        work.push_back((prev, TrackedLoc::ScratchCell(cell), depth + 1));
                     }
                 }
             }
         }
     }
 
-    if let Some(address) = found_ram_cell {
+    if let Some(address) = found_dedicated_cell.or(found_scratch_cell) {
         let info = direct_writers.get(&address);
         let has_accumulator_writer = info.is_some_and(|w| w.has_accumulator_writer);
         let proven_direct_max = info.and_then(|w| {
@@ -1176,19 +1328,81 @@ fn recover_dispatch_selector(decoded: &Decoded, call_pc: u16) -> DispatchSelecto
     }
 }
 
+/// Scan for standalone `JMP ($ram_ptr)` instructions through internal RAM,
+/// excluding the internal `JMP ($zp)` inside detected `JumpEngine` helpers.
+fn scan_indirect_jump_sites(
+    decoded: &Decoded,
+    dispatchers: &BTreeSet<u16>,
+) -> Vec<IndirectJumpSite> {
+    let mut sites = Vec::new();
+    for (&pc, &insn) in &decoded.insns {
+        if insn.mnemonic != "JMP" || insn.mode != Mode::Ind || insn.operand >= 0x2000 {
+            continue;
+        }
+        // Skip the internal `JMP ($zp)` inside a JumpEngine helper routine
+        // (typically within 32 bytes after the helper entry point).
+        let inside_jump_engine = dispatchers
+            .iter()
+            .any(|&helper| pc >= helper && pc.saturating_sub(helper) <= 32);
+        if inside_jump_engine {
+            continue;
+        }
+        let Some(pointer_lo) = ram_alias(insn.operand) else {
+            continue;
+        };
+        // 6502 indirect JMP wraps the high byte within the same 256-byte page.
+        let hi_raw = (insn.operand & 0xFF00) | ((insn.operand.wrapping_add(1)) & 0x00FF);
+        let pointer_hi = ram_alias(hi_raw).unwrap_or((pointer_lo + 1) & 0x07FF);
+        sites.push(IndirectJumpSite {
+            jmp_address: pc,
+            pointer_lo,
+            pointer_hi,
+        });
+    }
+    sites.sort_by_key(|s| s.jmp_address);
+    sites
+}
+
+#[allow(clippy::too_many_lines)]
 fn build_corruption_chains(
     stores: &[UnsafeRamStore],
     dispatches: &[DispatchSiteScan],
+    indirect_jmps: &[IndirectJumpSite],
     index_cell_to_stores: &BTreeMap<u16, Vec<usize>>,
     selector_cell_to_dispatches: &BTreeMap<u16, Vec<usize>>,
+    selector_cell_to_indirect_jmps: &BTreeMap<u16, Vec<usize>>,
 ) -> Vec<CorruptionChain> {
+    // Only enumerate chains starting from confirmed unbounded/corruptible
+    // stores; unproven-register stores are NOT proved safe, but are omitted
+    // from chain enumeration to keep output actionable (documented in coverage).
+    let mut ordered_starts: Vec<usize> = stores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.confirmed_unbounded_index)
+        .map(|(i, _)| i)
+        .collect();
+    ordered_starts.sort_by(|&a, &b| {
+        stores[b]
+            .uses_dedicated_index
+            .cmp(&stores[a].uses_dedicated_index)
+            .then_with(|| {
+                stores[a]
+                    .min_high_value_spill_offset
+                    .unwrap_or(u16::MAX)
+                    .cmp(&stores[b].min_high_value_spill_offset.unwrap_or(u16::MAX))
+            })
+            .then_with(|| stores[a].base.cmp(&stores[b].base))
+            .then_with(|| stores[a].pc.cmp(&stores[b].pc))
+    });
+
     // Deduplicate starting stores by (base, index_cell) so sibling field stores
     // into the same buffer don't multiply identical chain paths.
     let mut seen_start_group: BTreeSet<(u16, Option<u16>)> = BTreeSet::new();
     let mut chains: Vec<CorruptionChain> = Vec::new();
-    let mut seen_chain_sig: BTreeSet<(u16, u16, u16)> = BTreeSet::new();
+    let mut seen_chain_sig: BTreeSet<(u16, u16, u16, u16)> = BTreeSet::new();
 
-    for (start_idx, start_store) in stores.iter().enumerate() {
+    for start_idx in ordered_starts {
+        let start_store = &stores[start_idx];
         let start_origin_cell = match start_store.index_origin {
             IndexOrigin::RamCell { address, .. } => Some(address),
             _ => None,
@@ -1230,7 +1444,12 @@ fn build_corruption_chains(
                 if let Some(d_indices) = selector_cell_to_dispatches.get(&target_cell) {
                     for &d_idx in d_indices {
                         let site = &dispatches[d_idx];
-                        let sig = (next_hops[0].base, target_cell, site.call_address);
+                        let sig = (
+                            next_hops[0].base,
+                            next_hops[0].corrupted_cell,
+                            target_cell,
+                            site.call_address,
+                        );
                         if seen_chain_sig.insert(sig) {
                             chains.push(CorruptionChain {
                                 hops: next_hops.clone(),
@@ -1243,14 +1462,37 @@ fn build_corruption_chains(
                     }
                 }
 
+                if let Some(j_indices) = selector_cell_to_indirect_jmps.get(&target_cell) {
+                    for &j_idx in j_indices {
+                        let site = &indirect_jmps[j_idx];
+                        let sig = (
+                            next_hops[0].base,
+                            next_hops[0].corrupted_cell,
+                            target_cell,
+                            site.jmp_address,
+                        );
+                        if seen_chain_sig.insert(sig) {
+                            chains.push(CorruptionChain {
+                                hops: next_hops.clone(),
+                                final_cell: target_cell,
+                                dispatch_call_pc: site.jmp_address,
+                                ram_target_count: 1,
+                                sample_ram_target: None,
+                            });
+                        }
+                    }
+                }
+
                 if next_hops.len() < MAX_CORRUPTION_CHAIN_HOPS {
                     if let Some(next_store_indices) = index_cell_to_stores.get(&target_cell) {
                         let mut next_visited = visited_cells.clone();
                         next_visited.insert(target_cell);
-                        // Pick one representative store per downstream base.
+                        // Pick one representative confirmed store per downstream base.
                         let mut seen_bases = BTreeSet::new();
                         for &next_idx in next_store_indices {
-                            if seen_bases.insert(stores[next_idx].base) {
+                            if stores[next_idx].confirmed_unbounded_index
+                                && seen_bases.insert(stores[next_idx].base)
+                            {
                                 queue.push_back((
                                     next_idx,
                                     next_hops.clone(),
@@ -1264,18 +1506,41 @@ fn build_corruption_chains(
         }
     }
 
+    let dedicated_by_pc: BTreeMap<u16, bool> = stores
+        .iter()
+        .map(|s| (s.pc, s.uses_dedicated_index))
+        .collect();
     chains.sort_by(|left, right| {
-        let left_conf = stores
+        let left_ded = left
+            .hops
             .iter()
-            .find(|s| s.pc == left.hops[0].store_pc)
-            .is_some_and(|s| s.confirmed_unbounded_index);
-        let right_conf = stores
+            .all(|h| dedicated_by_pc.get(&h.store_pc).copied().unwrap_or(false));
+        let right_ded = right
+            .hops
             .iter()
-            .find(|s| s.pc == right.hops[0].store_pc)
-            .is_some_and(|s| s.confirmed_unbounded_index);
-        right_conf
-            .cmp(&left_conf)
+            .all(|h| dedicated_by_pc.get(&h.store_pc).copied().unwrap_or(false));
+        let left_first_off = left.hops[0].required_offset;
+        let right_first_off = right.hops[0].required_offset;
+        let left_max_off = left
+            .hops
+            .iter()
+            .map(|h| h.required_offset)
+            .max()
+            .unwrap_or(255);
+        let right_max_off = right
+            .hops
+            .iter()
+            .map(|h| h.required_offset)
+            .max()
+            .unwrap_or(255);
+        let left_feasible = left_max_off <= 0xC0;
+        let right_feasible = right_max_off <= 0xC0;
+        right_ded
+            .cmp(&left_ded)
+            .then_with(|| right_feasible.cmp(&left_feasible))
             .then_with(|| left.hops.len().cmp(&right.hops.len()))
+            .then_with(|| left_max_off.cmp(&right_max_off))
+            .then_with(|| left_first_off.cmp(&right_first_off))
             .then_with(|| left.dispatch_call_pc.cmp(&right.dispatch_call_pc))
             .then_with(|| left.hops[0].store_pc.cmp(&right.hops[0].store_pc))
     });
@@ -1486,11 +1751,151 @@ pub mod synthetic_roms {
 
         rom
     }
+
+    /// Build a second original NROM test ROM with a clearly different bug shape
+    /// from [`build_buffer_overflow_test_rom`]:
+    ///
+    /// - **No append-offset RAM variable:** uses an `INX` scan loop over a
+    ///   fixed zero-page entity table (`$0040-$0043`) with zero-page indexed
+    ///   stores (`STA $40,X` and `STA $41,X`).
+    /// - **No `JumpEngine` inline table:** dispatches via a standalone indirect
+    ///   jump `JMP ($0044)` through a 2-byte RAM function pointer initialized to
+    ///   safe ROM handler `$8100` (`$44 = $00`, `$45 = $81`).
+    /// - Holding `Right` (`$01`) and tapping `B` (`$40`) spawns entries into the
+    ///   first zero byte of `$40,X`, writing `$10` at `$40,X` and `$00` at
+    ///   `$41,X`.
+    ///   - In the **buggy** ROM (`guarded == false`): no `CPX #$02` guard, so
+    ///     the 5th spawn (`X = 4`) overwrites `($0044)` with `$0010`
+    ///     (controller-data RAM), and `JMP ($0044)` jumps straight into `$0010`.
+    ///   - In the **corrected twin** (`guarded == true`): `CPX #$02; BCS done`
+    ///     bounds `X <= 1`, proving both `$40,X` and `$41,X` safe against `$44`.
+    #[allow(clippy::too_many_lines)]
+    #[must_use]
+    pub fn build_indirect_jump_zp_wrap_test_rom(guarded: bool) -> Vec<u8> {
+        let mut rom = vec![0_u8; 16 + 32 * 1024 + 8 * 1024];
+        rom[0..4].copy_from_slice(b"NES\x1A");
+        rom[4] = 2;
+        rom[5] = 1;
+
+        let prg = &mut rom[16..16 + 32 * 1024];
+        let write_at = |prg: &mut [u8], addr: u16, code: &[u8]| {
+            let off = usize::from(addr - 0x8000);
+            prg[off..off + code.len()].copy_from_slice(code);
+        };
+
+        // $8000: Reset — init SP, controller bytes, indirect pointer ($0044) = $8100, enable NMI.
+        #[rustfmt::skip]
+        let reset: &[u8] = &[
+            0x78,             // $8000: SEI
+            0xD8,             // $8001: CLD
+            0xA2, 0xFF,       // $8002: LDX #$FF
+            0x9A,             // $8004: TXS
+            0xA9, 0x00,       // $8005: LDA #$00
+            0x85, 0x10,       // $8007: STA $10 (pad1)
+            0x85, 0x11,       // $8009: STA $11 (prev_pad1)
+            0x85, 0x44,       // $800B: STA $44 (handler ptr lo = $00)
+            0xA9, 0x81,       // $800D: LDA #$81
+            0x85, 0x45,       // $800F: STA $45 (handler ptr hi = $81)
+            0xA9, 0x80,       // $8011: LDA #$80 (enable NMI)
+            0x8D, 0x00, 0x20, // $8013: STA $2000
+            0x4C, 0x16, 0x80, // $8016: JMP $8016
+        ];
+        write_at(prg, 0x8000, reset);
+
+        // $8020: NMI handler — poll $4016 -> $10, SpawnEntity ($8060), CallHandler ($80B0), RTI.
+        #[rustfmt::skip]
+        let nmi: &[u8] = &[
+            0xA5, 0x10,       // LDA $10
+            0x85, 0x11,       // STA $11
+            0xA9, 0x01,       // LDA #$01
+            0x8D, 0x16, 0x40, // STA $4016
+            0xA9, 0x00,       // LDA #$00
+            0x8D, 0x16, 0x40, // STA $4016
+            0xA2, 0x08,       // LDX #$08
+            0xAD, 0x16, 0x40, // $8030: LDA $4016
+            0x4A,             // LSR A
+            0x26, 0x10,       // ROL $10
+            0xCA,             // DEX
+            0xD0, 0xF7,       // BNE $8030
+            0x20, 0x60, 0x80, // JSR $8060 (SpawnEntity)
+            0x20, 0xB0, 0x80, // JSR $80B0 (CallHandler)
+            0x40,             // RTI
+        ];
+        write_at(prg, 0x8020, nmi);
+
+        // $8060: SpawnEntity — when Right ($01) held and B ($40) newly pressed,
+        // scan $40,X for zero and write $10 to $40,X and $00 to $41,X.
+        if guarded {
+            #[rustfmt::skip]
+            let spawn_guarded: &[u8] = &[
+                0xA5, 0x10, // $8060: LDA $10
+                0x29, 0x01, // $8062: AND #$01 (Right)
+                0xF0, 0x32, // $8064: BEQ $8098
+                0xA5, 0x10, // $8066: LDA $10
+                0x29, 0x40, // $8068: AND #$40 (B)
+                0xF0, 0x2C, // $806A: BEQ $8098
+                0xA5, 0x11, // $806C: LDA $11
+                0x29, 0x40, // $806E: AND #$40 (prev B)
+                0xD0, 0x26, // $8070: BNE $8098
+                0xA2, 0x00, // $8072: LDX #$00
+                // $8074: scan_loop (guarded: X < 2, so $40,X <= $41 and $41,X <= $42 < $44)
+                0xE0, 0x02, // $8074: CPX #$02
+                0xB0, 0x20, // $8076: BCS $8098
+                0xB5, 0x40, // $8078: LDA $40,X
+                0xF0, 0x03, // $807A: BEQ $807F
+                0xE8,       // $807C: INX
+                0xD0, 0xF5, // $807D: BNE $8074
+                0xA9, 0x10, // $807F: LDA #$10
+                0x95, 0x40, // $8081: STA $40,X
+                0xA9, 0x00, // $8083: LDA #$00
+                0x95, 0x41, // $8085: STA $41,X
+                0x60,       // $8087: RTS
+            ];
+            write_at(prg, 0x8060, spawn_guarded);
+        } else {
+            #[rustfmt::skip]
+            let spawn_buggy: &[u8] = &[
+                0xA5, 0x10, // $8060: LDA $10
+                0x29, 0x01, // $8062: AND #$01 (Right)
+                0xF0, 0x32, // $8064: BEQ $8098
+                0xA5, 0x10, // $8066: LDA $10
+                0x29, 0x40, // $8068: AND #$40 (B)
+                0xF0, 0x2C, // $806A: BEQ $8098
+                0xA5, 0x11, // $806C: LDA $11
+                0x29, 0x40, // $806E: AND #$40 (prev B)
+                0xD0, 0x26, // $8070: BNE $8098
+                0xA2, 0x00, // $8072: LDX #$00
+                // $8074: scan_loop (UNBOUNDED!)
+                0xB5, 0x40, // $8074: LDA $40,X
+                0xF0, 0x03, // $8076: BEQ $807B
+                0xE8,       // $8078: INX
+                0xD0, 0xF9, // $8079: BNE $8074
+                0xA9, 0x10, // $807B: LDA #$10
+                0x95, 0x40, // $807D: STA $40,X
+                0xA9, 0x00, // $807F: LDA #$00
+                0x95, 0x41, // $8081: STA $41,X
+                0x60,       // $8083: RTS
+            ];
+            write_at(prg, 0x8060, spawn_buggy);
+        }
+        write_at(prg, 0x8098, &[0x60]); // RTS
+
+        // $80B0: standalone indirect jump through RAM pointer ($0044/$0045).
+        write_at(prg, 0x80B0, &[0x6C, 0x44, 0x00]); // JMP ($0044)
+                                                    // $8100: safe ROM handler (RTS).
+        write_at(prg, 0x8100, &[0x60]);
+        // Hardware vectors: NMI=$8020, RESET=$8000, IRQ=$8100.
+        write_at(prg, 0xFFFA, &[0x20, 0x80, 0x00, 0x80, 0x00, 0x81]);
+
+        rom
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::synthetic_roms::build_buffer_overflow_test_rom;
+    use super::synthetic_roms::{
+        build_buffer_overflow_test_rom, build_indirect_jump_zp_wrap_test_rom,
+    };
     use super::{scan_ram_glitches_nrom, DispatchSelectorOrigin, IndexOrigin};
     use nes_cartridge::Cartridge;
 
@@ -1562,5 +1967,50 @@ mod tests {
         assert_eq!(report.coverage.total_ram_indexed_stores, 1);
         assert_eq!(report.coverage.proven_safe_stores, 1);
         assert!(!report.coverage.not_covered.is_empty());
+    }
+
+    #[test]
+    fn static_scan_flags_planted_indirect_jmp_slot_loop_and_chain() {
+        let rom_bytes = build_indirect_jump_zp_wrap_test_rom(false);
+        let cart = Cartridge::from_bytes(&rom_bytes).expect("synthetic indirect-jmp ROM parses");
+        let report = scan_ram_glitches_nrom(&cart.prg_rom, Cartridge::compute_sha256(&rom_bytes))
+            .expect("scan succeeds");
+
+        assert_eq!(report.coverage.flagged_unsafe_stores, 2);
+        assert_eq!(report.coverage.confirmed_dedicated_leads, 2);
+        assert_eq!(report.dispatch_sites.len(), 0);
+        assert_eq!(report.indirect_jump_sites.len(), 1);
+        assert_eq!(report.indirect_jump_sites[0].jmp_address, 0x80B0);
+        assert_eq!(report.indirect_jump_sites[0].pointer_lo, 0x0044);
+        assert_eq!(report.indirect_jump_sites[0].pointer_hi, 0x0045);
+        assert!(
+            report
+                .unsafe_ram_stores
+                .iter()
+                .any(|s| s.pc == 0x807D
+                    && matches!(s.index_origin, IndexOrigin::UnboundedLoop { .. }))
+        );
+        assert!(report
+            .corruption_chains
+            .iter()
+            .any(|c| c.dispatch_call_pc == 0x80B0 && c.final_cell == 0x0044));
+    }
+
+    #[test]
+    fn static_scan_reports_nothing_on_guarded_indirect_jmp_twin_rom() {
+        let rom_bytes = build_indirect_jump_zp_wrap_test_rom(true);
+        let cart =
+            Cartridge::from_bytes(&rom_bytes).expect("synthetic guarded indirect-jmp ROM parses");
+        let report = scan_ram_glitches_nrom(&cart.prg_rom, Cartridge::compute_sha256(&rom_bytes))
+            .expect("scan succeeds");
+
+        assert_eq!(
+            report.coverage.flagged_unsafe_stores, 0,
+            "guarded twin should flag zero unsafe stores: {:?}",
+            report.unsafe_ram_stores
+        );
+        assert_eq!(report.coverage.total_ram_indexed_stores, 2);
+        assert_eq!(report.coverage.proven_safe_stores, 2);
+        assert!(report.corruption_chains.is_empty());
     }
 }

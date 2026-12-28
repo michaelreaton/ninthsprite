@@ -73,30 +73,32 @@ attempts are getting warmer.
 `glitch-scan` inspects a ROM's decoded 6502 code without running it. It flags
 indexed stores into internal RAM (`$0000-$07FF`) whose index is not proved to
 stay within the inferred buffer extent, recovers inline jump-table dispatch
-sites without stopping at the first non-PRG entry, and traces multi-hop chains
-from unsafe RAM writes to unguarded dispatch selectors.
+sites without stopping at the first non-PRG entry, tracks standalone indirect
+jumps (`JMP ($ram_ptr)`), and traces multi-hop chains from confirmed unbounded
+RAM writes to unguarded dispatch selectors or indirect-jump pointers.
 
 ```sh
 cargo run --release -p search-harness -- glitch-scan game/eight-is-a-crowd.nes
 ```
 
 ```text
-schema=nes-glitch-scan schema_version=1 decoded=1174 ram_indexed_stores=49 proven_safe=12 flagged_unsafe=37 confirmed_unbounded=24 dispatch_sites=0 unguarded_ram_dispatches=0 chains=0 watched_index_cells=5 watched_selector_cells=0 json=none
+schema=nes-glitch-scan schema_version=1 decoded=1174 ram_indexed_stores=49 proven_safe=12 flagged_unsafe=37 confirmed_dedicated_leads=24 confirmed_scratch=0 unproven_register=13 dispatch_sites=0 unguarded_ram_dispatches=0 indirect_jmps=0 chains=0 watched_index_cells=5 watched_selector_cells=0 json=none
 ```
 
 `glitch-search` takes the static targets from `glitch-scan` and runs a seeded,
 time-bounded dynamic search. It profiles baseline behaviour (including hardware
 controller-data RAM addresses via `$4016`/`$4017` reads and idle-volatile bytes),
-hill-climbs watched buffer indices toward overflow, probes `Start`/pause
-sequences when RAM execution is reached, and replays every reported witness from
-power-on on a fresh interpreter to verify it.
+hill-climbs watched buffer indices toward overflow, tracks multi-hop corruption
+depth and corrupted byte escalation, probes `Start`/pause sequences when RAM
+execution is reached, and replays every reported witness from power-on on a
+fresh interpreter to verify it.
 
 ```sh
-cargo run --release -p search-harness -- glitch-search game/eight-is-a-crowd.nes --rollout 64 --max-horizon 192 --max-seconds 20 --workers 12 --seed 777
+cargo run --release -p search-harness -- glitch-search game/eight-is-a-crowd.nes --rollout 64 --max-horizon 192 --max-seconds 20 --workers 4 --seed 777
 ```
 
 ```text
-schema=nes-glitch-search schema_version=1 level=level_a_static_unsafe_write static_unsafe_stores=37 static_chains=0 episodes=768 escalation_trials=0 frames=49152 wall_ms=20769 seed=777 workers=12 state_buckets=100 novel_writes=101 oob_writes=59403 anomalies=0 ram_execs=0 ctrl_execs=0 legality=strict-no-contradictory-directions
+schema=nes-glitch-search schema_version=1 level=level_a_static_unsafe_write static_unsafe_stores=37 static_chains=0 episodes=240 escalation_trials=0 frames=15360 wall_ms=20214 seed=777 workers=4 state_buckets=67 novel_writes=98 oob_writes=18918 anomalies=0 max_chain_depth=0 ram_execs=0 ctrl_execs=0 legality=strict-no-contradictory-directions
   nothing found within search budget.
 ```
 
@@ -109,7 +111,11 @@ budget and input settings did not explore.
 
 A flagged store is a place to look, not a bug. The scan flags every store it
 can't prove safe, which in a large game is most of them: it flags 730 of the 776
-indexed RAM stores in *Super Mario Bros.*
+indexed RAM stores in *Super Mario Bros.* The summary splits those into
+confirmed dedicated-index leads (138 in *Super Mario Bros.*, ranked first by
+tier and smallest spill offset), shared zero-page scratch stores (59), and
+unproven-register stores (533). Omitted scratch and unproven stores are still
+recorded in `--json` and are **not** proved safe.
 
 `--max-seconds` stops the search on the clock, so a busy or slower computer gets
 less done. To repeat a search exactly, use the same `--seed` with

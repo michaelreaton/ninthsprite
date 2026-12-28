@@ -2003,22 +2003,20 @@ fn glitch_scan_command(args: &[String]) -> ExitCode {
         Ok(report) => report,
         Err(error) => return report_error(&format!("glitch-scan failed: {error}")),
     };
-    let confirmed_count = report
-        .unsafe_ram_stores
-        .iter()
-        .filter(|s| s.confirmed_unbounded_index)
-        .count();
     println!(
-        "schema={} schema_version={} decoded={} ram_indexed_stores={} proven_safe={} flagged_unsafe={} confirmed_unbounded={} dispatch_sites={} unguarded_ram_dispatches={} chains={} watched_index_cells={} watched_selector_cells={} json={}",
+        "schema={} schema_version={} decoded={} ram_indexed_stores={} proven_safe={} flagged_unsafe={} confirmed_dedicated_leads={} confirmed_scratch={} unproven_register={} dispatch_sites={} unguarded_ram_dispatches={} indirect_jmps={} chains={} watched_index_cells={} watched_selector_cells={} json={}",
         report.schema,
         report.schema_version,
         report.coverage.decoded_instructions,
         report.coverage.total_ram_indexed_stores,
         report.coverage.proven_safe_stores,
         report.coverage.flagged_unsafe_stores,
-        confirmed_count,
+        report.coverage.confirmed_dedicated_leads,
+        report.coverage.confirmed_scratch_index_stores,
+        report.coverage.unproven_register_stores,
         report.coverage.dispatch_sites_analyzed,
         report.coverage.unguarded_ram_dispatch_sites,
+        report.coverage.indirect_jump_sites_analyzed,
         report.corruption_chains.len(),
         report.watched_index_cells.len(),
         report.watched_selector_cells.len(),
@@ -2026,7 +2024,7 @@ fn glitch_scan_command(args: &[String]) -> ExitCode {
     );
     if !report.corruption_chains.is_empty() {
         println!(
-            "  -- static corruption chains reaching unguarded RAM dispatches ({}) --",
+            "  -- confirmed static corruption chains reaching unguarded RAM dispatches/indirect jumps ({}) --",
             report.corruption_chains.len()
         );
         for chain in report.corruption_chains.iter().take(25) {
@@ -2046,7 +2044,7 @@ fn glitch_scan_command(args: &[String]) -> ExitCode {
                 .collect::<Vec<_>>()
                 .join("  ==>  ");
             let sample = chain.sample_ram_target.map_or_else(
-                || "none".to_string(),
+                || "indirect_jmp".to_string(),
                 |t| format!("idx=${:02X} -> ${:04X}", t.table_index, t.target_pc),
             );
             println!(
@@ -2057,18 +2055,19 @@ fn glitch_scan_command(args: &[String]) -> ExitCode {
             );
         }
     }
-    let tier1_2: Vec<_> = report
+    let dedicated_leads: Vec<_> = report
         .unsafe_ram_stores
         .iter()
-        .filter(|s| s.risk_tier <= 2)
+        .filter(|s| s.confirmed_unbounded_index && s.uses_dedicated_index)
         .collect();
-    if !tier1_2.is_empty() {
+    if !dedicated_leads.is_empty() {
         println!(
-            "  -- tier 1/2 unsafe RAM-indexed stores ({} of {} flagged) --",
-            tier1_2.len(),
-            report.unsafe_ram_stores.len()
+            "  -- top confirmed dedicated-index leads ({} stores; {} shared-scratch and {} unproven-register stores omitted here but NOT proved safe) --",
+            dedicated_leads.len(),
+            report.coverage.confirmed_scratch_index_stores,
+            report.coverage.unproven_register_stores,
         );
-        for store in tier1_2.iter().take(30) {
+        for store in dedicated_leads.iter().take(30) {
             let origin = match &store.index_origin {
                 IndexOrigin::RamCell {
                     address,
@@ -2081,10 +2080,12 @@ fn glitch_scan_command(args: &[String]) -> ExitCode {
                 IndexOrigin::UnboundedLoop { step_pc } => format!("loop@${step_pc:04X}"),
                 IndexOrigin::UnprovenRegister => "unproven_reg".to_string(),
             };
+            let min_off = store
+                .min_high_value_spill_offset
+                .map_or_else(|| "none".to_string(), |o| format!("${o:02X}"));
             println!(
-                "  tier={} confirmed={} {}  base=${:04X} ext={} origin=[{origin}] spill_targets={}",
+                "  tier={} min_spill={min_off} {}  base=${:04X} ext={} origin=[{origin}] spill_targets={}",
                 store.risk_tier,
-                store.confirmed_unbounded_index,
                 store.instruction,
                 store.base,
                 store.inferred_extent,
@@ -2241,7 +2242,7 @@ fn glitch_search_command(args: &[String]) -> ExitCode {
 
     let r = &outcome.report;
     println!(
-        "schema={} schema_version={} level={} static_unsafe_stores={} static_chains={} episodes={} escalation_trials={} frames={} wall_ms={} seed={} workers={} state_buckets={} novel_writes={} oob_writes={} anomalies={} ram_execs={} ctrl_execs={} legality={}",
+        "schema={} schema_version={} level={} static_unsafe_stores={} static_chains={} episodes={} escalation_trials={} frames={} wall_ms={} seed={} workers={} state_buckets={} novel_writes={} oob_writes={} anomalies={} max_chain_depth={} ram_execs={} ctrl_execs={} legality={}",
         r.schema,
         r.schema_version,
         r.level_label,
@@ -2257,6 +2258,7 @@ fn glitch_search_command(args: &[String]) -> ExitCode {
         r.coverage.novel_writer_addr_pairs,
         r.coverage.oob_writes_observed,
         r.coverage.index_selector_anomalies_observed,
+        r.coverage.max_corruption_chain_depth,
         r.coverage.ram_executions_observed,
         r.coverage.controller_executions_observed,
         r.legality_mode,
