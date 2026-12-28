@@ -39,6 +39,13 @@ pub const GLITCH_SEARCH_SCHEMA: &str = "nes-glitch-search";
 /// Current schema version for [`GlitchSearchReport`].
 pub const GLITCH_SEARCH_SCHEMA_VERSION: u32 = 1;
 
+/// Episodes that share one view of the corpus before results are merged.
+///
+/// Later episodes build on merged results, so this must not depend on the
+/// worker count: the same seed and episode count must give the same search on
+/// any machine.
+const EPISODES_PER_BATCH: usize = 48;
+
 /// Highest milestone level reached during a dynamic glitch search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -626,7 +633,7 @@ pub fn run_glitch_search(
     let mut best_controller_exec: Option<RawWitness> = None;
 
     let workers = parallel::worker_limit();
-    let batch_size = (workers.saturating_mul(4)).clamp(4, 64);
+    let batch_size = EPISODES_PER_BATCH;
 
     // Phase 2: deterministic parallel batches of coverage- & corruption-guided episodes.
     loop {

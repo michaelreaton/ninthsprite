@@ -107,6 +107,15 @@ Every run reports the highest milestone achieved (`none`,
 cells and stores, and an explicit `not_covered` list stating what the search
 budget and input settings did not explore.
 
+A flagged store is a place to look, not a bug. The scan flags every store it
+can't prove safe, which in a large game is most of them: it flags 730 of the 776
+indexed RAM stores in *Super Mario Bros.*
+
+`--max-seconds` stops the search on the clock, so a busy or slower computer gets
+less done. To repeat a search exactly, use the same `--seed` with
+`--max-episodes <N>` and a time limit it won't reach. The number of workers
+doesn't change the result. One seed finding nothing says little, so try several.
+
 To start from an existing movie instead of power-on, pass `--movie <file>` and
 `--start-frame <N>`. Adding `--seed-span <N> --seed-stride <K>` profiles and
 seeds evenly spaced checkpoints across `N` frames of the movie. Pass
